@@ -9,6 +9,7 @@
 #include "ppp_auth.h"
 #include "ppp_lcp.h"
 #include "pwdb.h"
+#include "tis.h"
 
 #include "memdebug.h"
 
@@ -242,6 +243,15 @@ static int pap_recv_req(struct pap_auth_data *p, struct pap_hdr *hdr)
 	}
 
 	peer_id = _strndup((const char*)peer_id, peer_id_len);
+
+	{
+		int tis_res = ppp_auth_tis_check(p->ppp, peer_id);
+		if (tis_res == TIS_RESULT_DENY) {
+			pap_send_nak(p, hdr->id);
+			ppp_auth_failed(p->ppp, peer_id);
+			return -1;
+		}
+	}
 
 	if (conf_any_login) {
 		if (ppp_auth_succeeded(p->ppp, peer_id)) {

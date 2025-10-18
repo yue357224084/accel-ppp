@@ -15,6 +15,7 @@
 #include "ppp_auth.h"
 #include "ppp_lcp.h"
 #include "pwdb.h"
+#include "tis.h"
 
 #include "memdebug.h"
 
@@ -332,7 +333,16 @@ static void chap_recv_response(struct chap_auth_data *ad, struct chap_hdr *hdr)
 		return;
 	}
 
-	name = _strndup(msg->name,ntohs(msg->hdr.len) - sizeof(*msg) + 2);
+	name = _strndup(msg->name, ntohs(msg->hdr.len) - sizeof(*msg) + 2);
+
+	{
+		int tis_res = ppp_auth_tis_check(ad->ppp, name);
+		if (tis_res == TIS_RESULT_DENY) {
+			chap_send_failure(ad);
+			ppp_auth_failed(ad->ppp, name);
+			return;
+		}
+	}
 
 	if (conf_any_login) {
 		if (ppp_auth_succeeded(ad->ppp, name)) {

@@ -31,6 +31,7 @@
 #include "memdebug.h"
 
 #include "l2tp.h"
+#include "tis.h"
 #include "attr_defs.h"
 
 #ifndef SOL_PPPOL2TP
@@ -135,6 +136,10 @@ struct l2tp_sess_t
 	uint16_t hide_avps:1;
 	uint16_t send_seq:1;
 	uint16_t recv_seq:1;
+	uint16_t tis_checked:1;
+	uint16_t tis_allow:1;
+	uint16_t tis_pending:1;
+	uint16_t tis_has_reason:1;
 	int reorder_timeout;
 
 	struct triton_timer_t timeout_timer;
@@ -145,7 +150,49 @@ struct l2tp_sess_t
 	int apses_state;
 	struct ap_ctrl ctrl;
 	struct ppp_t ppp;
+	uint16_t tis_res;
+	uint16_t tis_err;
 };
+
+int __export l2tp_tis_pre_auth(struct ap_session *apses, const char *username)
+{
+	struct l2tp_sess_t *sess;
+	int r;
+
+	if (!apses || apses->ctrl->type != CTRL_TYPE_L2TP)
+		return TIS_RESULT_UNAVAILABLE;
+
+	if (!username || !*username)
+		return TIS_RESULT_UNAVAILABLE;
+
+	if (!triton_module_loaded("tis"))
+		return TIS_RESULT_UNAVAILABLE;
+
+	sess = container_of(apses->ctrl, typeof(*sess), ctrl);
+
+	r = tis_lookup(username);
+	if (r == TIS_RESULT_ALLOW) {
+		sess->tis_checked = 1;
+		sess->tis_allow = 1;
+		sess->tis_pending = 0;
+		return TIS_RESULT_ALLOW;
+	}
+
+	if (r == TIS_RESULT_DENY) {
+		sess->tis_checked = 1;
+		sess->tis_allow = 0;
+		sess->tis_pending = 0;
+		sess->tis_has_reason = 1;
+		sess->tis_res = 2;
+		sess->tis_err = 8;
+		log_session(log_error, sess,
+			    "tis: 用户 %s 不在允许名单，拒绝接入\n",
+			    username);
+		return TIS_RESULT_DENY;
+	}
+
+	return TIS_RESULT_UNAVAILABLE;
+}
 
 struct l2tp_conn_t
 {
@@ -1243,7 +1290,9 @@ static void l2tp_session_apses_finished(void *data)
 	if (sess->state1 == STATE_ESTB) {
 		log_session(log_info1, sess,
 			    "data channel closed, disconnecting session\n");
-		l2tp_session_disconnect_push(sess, 2, 0);
+		l2tp_session_disconnect_push(sess,
+					     sess->tis_has_reason ? sess->tis_res : 2,
+					     sess->tis_has_reason ? sess->tis_err : 0);
 	} else {
 		log_session(log_warn, sess,
 			    "avoiding disconnection of session with no data channel:"
@@ -3330,6 +3379,7 @@ static int l2tp_recv_ICRQ(struct l2tp_conn_t *conn,
 	const struct l2tp_attr_t *attr;
 	const struct l2tp_attr_t *assigned_sid = NULL;
 	const struct l2tp_attr_t *unknown_attr = NULL;
+	const struct l2tp_attr_t *proxy_auth_name = NULL;
 	struct l2tp_sess_t *sess = NULL;
 	uint16_t peer_sid = 0;
 	uint16_t sid = 0;
@@ -3389,6 +3439,13 @@ static int l2tp_recv_ICRQ(struct l2tp_conn_t *conn,
 				}
 			case Sub_Address:
 			case Physical_Channel_ID:
+			case Proxy_Authen_Type:
+			case Proxy_Authen_Challenge:
+			case Proxy_Authen_ID:
+			case Proxy_Authen_Response:
+				break;
+			case Proxy_Authen_Name:
+				proxy_auth_name = attr;
 				break;
 			default:
 				if (attr->M)
@@ -3457,6 +3514,28 @@ static int l2tp_recv_ICRQ(struct l2tp_conn_t *conn,
 		res = 2;
 		err = 8;
 		goto out_reject;
+	}
+
+	if (triton_module_loaded("tis")) {
+		const char *username = proxy_auth_name && proxy_auth_name->length > 0 ? proxy_auth_name->val.string : NULL;
+		if (username) {
+			int r = tis_lookup(username);
+			if (r == TIS_RESULT_DENY) {
+				log_tunnel(log_error, conn,
+					   "tis: 用户 %s 不在允许名单，拒绝 L2TP 会话\n",
+					   username);
+				res = 2;
+				err = 8;
+				goto out_reject;
+			} else if (r == TIS_RESULT_ALLOW) {
+				sess->tis_checked = 1;
+				sess->tis_allow = 1;
+				sess->tis_pending = 0;
+			} else {
+				sess->tis_pending = 1;
+			}
+		} else
+			sess->tis_pending = 1;
 	}
 
 	if (l2tp_session_incall_reply(sess) < 0) {

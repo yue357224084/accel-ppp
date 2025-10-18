@@ -51,6 +51,11 @@ contains list of modules to load
 :   \
     PPTP controlling connection handling module.
 
+**l2tp**
+
+:   \
+    L2TP controlling connection handling module.
+
 **pppoe**
 
 :   \
@@ -109,6 +114,10 @@ contains list of modules to load
 **connlimit**
 
 :   This module limits connection rate from single source.
+
+**tis**
+
+:   Trusted identity selector module that enforces an allow-list for L2TP usernames before PPP authentication.
 
 # \[core\]
 
@@ -880,12 +889,25 @@ Configuration of L2TP module.
     :   If this option is given ppp interface will be renamed using
         **ifname** as a template, i.e l2tp%d =\> l2tp0.
 
-    **session-timeout=***n*
+**session-timeout=***n*
 
-    :   Specifies max sessions time in seconds, after this time session
-        will be terminated.\
-        This timeout can be redefined with radius attribute
-        Session-Timeout. 0 value means infinite timeout.
+:   Specifies max sessions time in seconds, after this time session
+    will be terminated.\
+    This timeout can be redefined with radius attribute
+    Session-Timeout. 0 value means infinite timeout.
+
+# \[tis\]
+
+\
+Configuration of the Trusted Identity Selector module used to guard L2TP sessions before PPP authentication. Load this module together with **l2tp** in the \[modules] section so the allow-list is enforced for every incoming call.
+
+**allow-file=***path*
+
+:   Absolute path to the username allow-list file. Each non-empty line must contain a single username. Lines beginning with `#` are treated as comments. If the file is empty, all lookups will be rejected. When a reload fails, the previously loaded list remains in use.
+
+**reload-interval=***n*
+
+:   Period (in seconds) for refreshing the allow-file at runtime (default 60). A value of 0 disables periodic reload; sending a configuration reload still forces an immediate refresh.
 
 # \[sstp\]
 

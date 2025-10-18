@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <sys/ioctl.h>
 #include <linux/route.h>
+#include <dlfcn.h>
 
 #include "ppp.h"
 #include "ipdb.h"
@@ -11,6 +12,7 @@
 #include "log.h"
 
 #include "ppp_auth.h"
+#include "tis.h"
 
 #include "memdebug.h"
 
@@ -32,6 +34,35 @@ static void auth_layer_finish(struct ppp_layer_data_t *);
 static void auth_layer_free(struct ppp_layer_data_t *);
 
 static void __ppp_auth_started(struct ppp_t *ppp);
+
+typedef int (*l2tp_tis_pre_auth_fn)(struct ap_session *, const char *);
+
+static l2tp_tis_pre_auth_fn tis_pre_auth_fn;
+static int tis_symbol_resolved;
+
+int __export ppp_auth_tis_check(struct ppp_t *ppp, const char *username)
+{
+	if (!username || !*username)
+		return TIS_RESULT_UNAVAILABLE;
+
+	if (ppp->ses.ctrl->type != CTRL_TYPE_L2TP)
+		return TIS_RESULT_UNAVAILABLE;
+
+	if (!triton_module_loaded("tis"))
+		return TIS_RESULT_UNAVAILABLE;
+
+	if (!tis_symbol_resolved) {
+		tis_pre_auth_fn = (l2tp_tis_pre_auth_fn)dlsym(RTLD_DEFAULT, "l2tp_tis_pre_auth");
+		if (!tis_pre_auth_fn)
+			log_ppp_warn("tis: 无法解析 l2tp_tis_pre_auth 符号: %s\n", dlerror());
+		tis_symbol_resolved = 1;
+	}
+
+	if (!tis_pre_auth_fn)
+		return TIS_RESULT_UNAVAILABLE;
+
+	return tis_pre_auth_fn(&ppp->ses, username);
+}
 
 struct auth_option_t
 {
