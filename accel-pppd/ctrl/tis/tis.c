@@ -168,7 +168,7 @@ int __export tis_reload_allow_file(int force)
 	if (count == 0)
 		log_warn("tis: 允许名单 '%s' 为空，将拒绝所有用户名\n", path);
 	else
-		log_info("tis: 已加载允许名单 '%s'，共 %zu 条记录\n", path, count);
+		log_info1("tis: 已加载允许名单 '%s'，共 %zu 条记录\n", path, count);
 
 	_free(path);
 	return 0;
@@ -276,7 +276,7 @@ static void tis_load_config(void)
 	pthread_rwlock_unlock(&tis_lock);
 
 	if (old_list) {
-		log_info("tis: 已禁用，清空缓存名单\n");
+		log_info1("tis: 已禁用，清空缓存名单\n");
 		tis_free_entries(old_list, old_count);
 	}
 
