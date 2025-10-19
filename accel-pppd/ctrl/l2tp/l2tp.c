@@ -334,6 +334,41 @@ static int sess_cmp(const void *a, const void *b)
 	return (sess_a->sid > sess_b->sid) - (sess_a->sid < sess_b->sid);
 }
 
+static int l2tp_tunnel_reserve_sid(struct l2tp_conn_t *conn, uint16_t *sid_out)
+{
+	uint16_t sid = 0;
+	uint16_t count;
+	ssize_t rdlen;
+	struct l2tp_sess_t key;
+
+	memset(&key, 0, sizeof(key));
+
+	for (count = UINT16_MAX; count > 0; --count) {
+		rdlen = read(urandom_fd, &sid, sizeof(sid));
+		if (rdlen != sizeof(sid)) {
+			log_tunnel(log_error, conn,
+				   "tis: 无法分配临时 Session ID:"
+				   " 读取 urandom 失败: %s\n",
+				   (rdlen < 0) ? strerror(errno) : "short read");
+			return -1;
+		}
+
+		if (sid == 0)
+			continue;
+
+		/* 检查当前隧道内是否已使用该 sid。 */
+		key.sid = sid;
+		if (!tfind(&key, &conn->sessions, sess_cmp)) {
+			*sid_out = sid;
+			return 0;
+		}
+	}
+
+	log_tunnel(log_error, conn,
+		   "tis: 无法分配临时 Session ID: 可用 ID 耗尽\n");
+	return -1;
+}
+
 static struct l2tp_sess_t *l2tp_tunnel_get_session(struct l2tp_conn_t *conn,
 						   uint16_t sid)
 {
@@ -859,7 +894,7 @@ out_err:
 }
 
 static int l2tp_tunnel_send_CDN(uint16_t sid, uint16_t peer_sid,
-				uint16_t res, uint16_t err)
+			uint16_t res, uint16_t err)
 {
 	struct l2tp_packet_t *pack = NULL;
 	struct l2tp_avp_result_code rc = {htons(res), htons(err)};
@@ -885,6 +920,54 @@ static int l2tp_tunnel_send_CDN(uint16_t sid, uint16_t peer_sid,
 				   sizeof(rc), 1) < 0) {
 		log_tunnel(log_error, conn, "impossible to send CDN:"
 			   " adding data to packet failed\n");
+		goto out_err;
+	}
+
+	pack->hdr.sid = htons(peer_sid);
+
+	l2tp_tunnel_send(conn, pack);
+
+	return 0;
+
+out_err:
+	if (pack)
+		l2tp_packet_free(pack);
+	return -1;
+}
+
+static int l2tp_tis_send_reject(struct l2tp_conn_t *conn, uint16_t peer_sid,
+			uint16_t res, uint16_t err)
+{
+	struct l2tp_packet_t *pack = NULL;
+	struct l2tp_avp_result_code rc = {htons(res), htons(err)};
+	uint16_t sid = 0;
+
+	log_tunnel(log_info2, conn,
+		  "tis: 预分配阶段发送 CDN (res: %hu, err: %hu)\n", res, err);
+
+	if (l2tp_tunnel_reserve_sid(conn, &sid) < 0) {
+		log_tunnel(log_error, conn,
+			  "tis: 无法发送 CDN: 分配 Session ID 失败\n");
+		goto out_err;
+	}
+
+	pack = l2tp_packet_alloc(2, Message_Type_Call_Disconnect_Notify,
+				 &conn->peer_addr, conn->hide_avps,
+				 conn->secret, conn->secret_len);
+	if (pack == NULL) {
+		log_tunnel(log_error, conn,
+			  "tis: 无法发送 CDN: 数据包分配失败\n");
+		goto out_err;
+	}
+	if (l2tp_packet_add_int16(pack, Assigned_Session_ID, sid, 1) < 0) {
+		log_tunnel(log_error, conn,
+			  "tis: 无法发送 CDN: 添加 AVP 失败\n");
+		goto out_err;
+	}
+	if (l2tp_packet_add_octets(pack, Result_Code, (uint8_t *)&rc,
+				   sizeof(rc), 1) < 0) {
+		log_tunnel(log_error, conn,
+			  "tis: 无法发送 CDN: 添加结果码失败\n");
 		goto out_err;
 	}
 
@@ -3389,6 +3472,10 @@ static int l2tp_recv_ICRQ(struct l2tp_conn_t *conn,
 	uint8_t	*called[254] = {0};
 	int n = 0;
 	int m = 0;
+	int tis_checked = 0;
+	int tis_allow = 0;
+	int tis_pending = 0;
+	const char *tis_username = NULL;
 
 	if (conn->state != STATE_ESTB && conn->lns_mode) {
 		log_tunnel(log_warn, conn, "discarding unexpected ICRQ\n");
@@ -3469,6 +3556,30 @@ static int l2tp_recv_ICRQ(struct l2tp_conn_t *conn,
 
 	peer_sid = assigned_sid->val.uint16;
 
+	if (triton_module_loaded("tis")) {
+		tis_username = (proxy_auth_name && proxy_auth_name->length > 0) ?
+			      proxy_auth_name->val.string : NULL;
+		if (tis_username && *tis_username) {
+			int tis_res = tis_lookup(tis_username);
+			if (tis_res == TIS_RESULT_DENY) {
+				log_tunnel(log_error, conn,
+					   "tis: 用户 %s 不在允许名单，拒绝 L2TP 会话\n",
+					   tis_username);
+				if (l2tp_tis_send_reject(conn, peer_sid, 2, 8) < 0)
+					log_tunnel(log_warn, conn,
+						   "tis: 发送拒绝 CDN 失败\n");
+				return -1;
+			} else if (tis_res == TIS_RESULT_ALLOW) {
+				tis_checked = 1;
+				tis_allow = 1;
+			} else {
+				tis_pending = 1;
+			}
+		} else {
+			tis_pending = 1;
+		}
+	}
+
 	sess = l2tp_tunnel_alloc_session(conn);
 	if (sess == NULL) {
 		log_tunnel(log_error, conn, "impossible to handle ICRQ:"
@@ -3481,6 +3592,14 @@ static int l2tp_recv_ICRQ(struct l2tp_conn_t *conn,
 
 	sess->peer_sid = peer_sid;
 	sid = sess->sid;
+
+	if (tis_checked) {
+		sess->tis_checked = 1;
+		sess->tis_allow = tis_allow;
+		sess->tis_pending = 0;
+	} else if (tis_pending) {
+		sess->tis_pending = 1;
+	}
 
 	/* Allocate memory for Calling-Number if exists, and put it to l2tp_sess_t structure */
 	if (calling != NULL && n > 0) {
@@ -3514,28 +3633,6 @@ static int l2tp_recv_ICRQ(struct l2tp_conn_t *conn,
 		res = 2;
 		err = 8;
 		goto out_reject;
-	}
-
-	if (triton_module_loaded("tis")) {
-		const char *username = proxy_auth_name && proxy_auth_name->length > 0 ? proxy_auth_name->val.string : NULL;
-		if (username) {
-			int r = tis_lookup(username);
-			if (r == TIS_RESULT_DENY) {
-				log_tunnel(log_error, conn,
-					   "tis: 用户 %s 不在允许名单，拒绝 L2TP 会话\n",
-					   username);
-				res = 2;
-				err = 8;
-				goto out_reject;
-			} else if (r == TIS_RESULT_ALLOW) {
-				sess->tis_checked = 1;
-				sess->tis_allow = 1;
-				sess->tis_pending = 0;
-			} else {
-				sess->tis_pending = 1;
-			}
-		} else
-			sess->tis_pending = 1;
 	}
 
 	if (l2tp_session_incall_reply(sess) < 0) {
