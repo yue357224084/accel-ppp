@@ -62,6 +62,7 @@ static int tis_read_allow_file(const char *path, char ***out_list, size_t *out_c
 			line[--linelen] = '\0';
 
 		char *start = line;
+		static const char *delims = " \t,;:|";
 		while (*start && isspace((unsigned char)*start))
 			++start;
 
@@ -71,6 +72,10 @@ static int tis_read_allow_file(const char *path, char ***out_list, size_t *out_c
 
 		if (*start == '\0' || *start == '#')
 			continue;
+
+		size_t token_len = strcspn(start, delims);
+		if (start[token_len] != '\0')
+			start[token_len] = '\0';
 
 		if (count == cap) {
 			size_t new_cap = cap ? cap * 2 : 16;
