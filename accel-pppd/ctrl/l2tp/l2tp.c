@@ -154,46 +154,6 @@ struct l2tp_sess_t
 	uint16_t tis_err;
 };
 
-int __export l2tp_tis_pre_auth(struct ap_session *apses, const char *username)
-{
-	struct l2tp_sess_t *sess;
-	int r;
-
-	if (!apses || apses->ctrl->type != CTRL_TYPE_L2TP)
-		return TIS_RESULT_UNAVAILABLE;
-
-	if (!username || !*username)
-		return TIS_RESULT_UNAVAILABLE;
-
-	if (!triton_module_loaded("tis"))
-		return TIS_RESULT_UNAVAILABLE;
-
-	sess = container_of(apses->ctrl, typeof(*sess), ctrl);
-
-	r = tis_lookup(username);
-	if (r == TIS_RESULT_ALLOW) {
-		sess->tis_checked = 1;
-		sess->tis_allow = 1;
-		sess->tis_pending = 0;
-		return TIS_RESULT_ALLOW;
-	}
-
-	if (r == TIS_RESULT_DENY) {
-		sess->tis_checked = 1;
-		sess->tis_allow = 0;
-		sess->tis_pending = 0;
-		sess->tis_has_reason = 1;
-		sess->tis_res = 2;
-		sess->tis_err = 8;
-		log_session(log_error, sess,
-			    "tis: 用户 %s 不在允许名单，拒绝接入\n",
-			    username);
-		return TIS_RESULT_DENY;
-	}
-
-	return TIS_RESULT_UNAVAILABLE;
-}
-
 struct l2tp_conn_t
 {
 	pthread_mutex_t ctx_lock;
@@ -269,6 +229,46 @@ static void apses_stop(void *data);
 			 sess->paren_conn->peer_tid, sess->sid,		\
 			 sess->peer_sid, ##__VA_ARGS__);		\
 	} while (0)
+
+int __export l2tp_tis_pre_auth(struct ap_session *apses, const char *username)
+{
+	struct l2tp_sess_t *sess;
+	int r;
+
+	if (!apses || apses->ctrl->type != CTRL_TYPE_L2TP)
+		return TIS_RESULT_UNAVAILABLE;
+
+	if (!username || !*username)
+		return TIS_RESULT_UNAVAILABLE;
+
+	if (!triton_module_loaded("tis"))
+		return TIS_RESULT_UNAVAILABLE;
+
+	sess = container_of(apses->ctrl, typeof(*sess), ctrl);
+
+	r = tis_lookup(username);
+	if (r == TIS_RESULT_ALLOW) {
+		sess->tis_checked = 1;
+		sess->tis_allow = 1;
+		sess->tis_pending = 0;
+		return TIS_RESULT_ALLOW;
+	}
+
+	if (r == TIS_RESULT_DENY) {
+		sess->tis_checked = 1;
+		sess->tis_allow = 0;
+		sess->tis_pending = 0;
+		sess->tis_has_reason = 1;
+		sess->tis_res = 2;
+		sess->tis_err = 8;
+		log_session(log_error, sess,
+			    "tis: 用户 %s 不在允许名单，拒绝接入\n",
+			    username);
+		return TIS_RESULT_DENY;
+	}
+
+	return TIS_RESULT_UNAVAILABLE;
+}
 
 static inline void comp_chap_md5(uint8_t *md5, uint8_t ident,
 				 const void *secret, size_t secret_len,
