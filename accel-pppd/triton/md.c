@@ -191,7 +191,15 @@ int __export triton_md_enable_handler(struct triton_md_handler_t *ud, int mode)
 		r = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, h->ud->fd, &h->epoll_event);
 
 	if (r) {
-		triton_log_error("md:epoll_ctl: %s",strerror(errno));
+		int err = errno;
+
+		if (err == EBADF || err == ENOENT) {
+			triton_log_error("md:epoll_ctl: fd %d already detached: %s",
+					 ud->fd, strerror(err));
+			return 0;
+		}
+
+		triton_log_error("md:epoll_ctl: %s", strerror(err));
 		abort();
 	}
 
@@ -253,4 +261,3 @@ void md_rearm(struct _triton_md_handler_t *h)
 
 	h->armed = 1;
 }
-
