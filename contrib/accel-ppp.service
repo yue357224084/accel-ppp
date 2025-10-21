@@ -4,8 +4,8 @@ After=network.target
 
 [Service]
 ExecStart=/usr/sbin/accel-pppd -d -p /var/run/accel-pppd.pid -c /etc/accel-ppp.conf
-StandardOutput=append:/var/log/accel-service.log
-StandardError=append:/var/log/accel-service-error.log
+StandardOutput=append:/var/log/accel-ppp/service.log
+StandardError=append:/var/log/accel-ppp/service-error.log
 ExecReload=/bin/kill -SIGUSR1 $MAINPID
 PIDFile=/var/run/accel-pppd.pid
 Type=forking
