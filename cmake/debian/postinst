@@ -7,4 +7,6 @@ mkdir /var/lib/accel-ppp > /dev/null 2>&1
 
 depmod
 
+/sbin/ldconfig >/dev/null 2>&1 || true
+
 exit 0

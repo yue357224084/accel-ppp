@@ -3,6 +3,11 @@ ADD_DEFINITIONS(-DPTHREAD_SPINLOCK)
 
 include(GNUInstallDirs)
 
+SET(ACCEL_PPP_LIBRARY_DIR "${CMAKE_INSTALL_PREFIX}/lib${LIB_SUFFIX}/accel-ppp")
+CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/accel-ppp.ld.so.conf.in
+	${CMAKE_CURRENT_BINARY_DIR}/accel-ppp-ld.so.conf
+	@ONLY)
+
 INCLUDE_DIRECTORIES(include)
 
 IF (MEMDEBUG)
@@ -151,11 +156,22 @@ ENDIF (HAVE_GETCONTEXT AND HAVE_SETCONTEXT)
 set_property(TARGET accel-pppd PROPERTY CMAKE_SKIP_BUILD_RPATH FALSE)
 set_property(TARGET accel-pppd PROPERTY CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
 set_property(TARGET accel-pppd PROPERTY INSTALL_RPATH_USE_LINK_PATH FALSE)
-set_property(TARGET accel-pppd PROPERTY INSTALL_RPATH ${CMAKE_INSTALL_PREFIX}/lib${LIB_SUFFIX}/accel-ppp)
+set_property(TARGET accel-pppd PROPERTY INSTALL_RPATH ${ACCEL_PPP_LIBRARY_DIR})
 
 INSTALL(TARGETS accel-pppd
 	RUNTIME DESTINATION sbin
 )
+INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/accel-ppp-ld.so.conf
+	DESTINATION "${CMAKE_INSTALL_SYSCONFDIR}/ld.so.conf.d"
+	RENAME accel-ppp.conf)
+INSTALL(CODE [=[
+	if("$ENV{DESTDIR}" STREQUAL "")
+		execute_process(COMMAND ldconfig RESULT_VARIABLE ldconfig_result)
+		if(NOT ldconfig_result EQUAL 0)
+			message(WARNING "ldconfig failed after installing accel-ppp")
+		endif()
+	endif()
+]=])
 
 INSTALL(FILES accel-ppp.conf.5 DESTINATION share/man/man5)
 
