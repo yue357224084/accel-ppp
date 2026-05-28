@@ -1,0 +1,24 @@
+[Unit]
+Description=Xray L2TP Service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/xray/
+Environment=GODEBUG="multipathtcp=0"
+TimeoutStartSec=30s
+ExecStart=/usr/local/bin/xray run  -c /opt/xray/xrayl2tp.json
+ExecStartPost=/bin/bash -c "sleep 2; /usr/local/bin/xray api ado --server=127.0.0.1:999 /opt/xray/xrayl2tp/*.json;/usr/local/bin/xray api adrules -append --server=127.0.0.1:999 /opt/xray/xrayl2tp/*.json ||true"
+Restart=always
+RestartSec=5
+StartLimitInterval=10
+StartLimitBurst=3
+KillMode=process
+KillSignal=SIGINT
+TimeoutStopSec=5
+StandardOutput=append:/opt/log/xrayl2tp.log
+StandardError=append:/opt/log/xrayl2tp.log
+
+[Install]
+WantedBy=multi-user.target

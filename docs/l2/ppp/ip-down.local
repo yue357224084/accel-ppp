@@ -1,0 +1,13 @@
+#!/bin/bash
+# /etc/ppp/ip-down.local
+
+
+
+if [ -z "$6" ];then
+  echo  "$@ `env`  ">>/opt/log/ppp_log_error.log
+else
+  CLIENT_IP="$6"
+echo "$(date +%s) $1 $4 $5 ${CLIENT_IP} $PEERNAME" >>/opt/log/ppp_logout.log
+# 简略记录到系统日志
+logger -t pppd "断开连接: iface=$1, client=${CLIENT_IP}, local=$4, peer=$5, username=$PEERNAME"
+fi

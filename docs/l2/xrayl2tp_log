@@ -1,0 +1,47 @@
+/opt/log/xrayl2tp.log {
+    daily
+    maxsize 500M
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
+
+
+
+/opt/log/strongswan.log {
+    daily
+    maxsize 500M
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
+
+
+/opt/log/ppp_log*.log {
+    monthly
+    rotate 6
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    dateext
+    dateformat .%Y-%m
+}
+
+/var/log/accel-ppp/*.log {
+  daily
+  rotate 7
+  compress
+  missingok
+  sharedscripts
+  postrotate
+    test -r /var/run/accel-pppd.pid && kill -HUP `cat /var/run/accel-pppd.pid`
+  endscript
+}

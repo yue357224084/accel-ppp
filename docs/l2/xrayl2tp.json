@@ -1,0 +1,128 @@
+{
+  "log": {
+    "loglevel": "warning",
+    "dnsLog": false,
+    "access": "/opt/log/xrayl2tp.log",
+    "error": "/opt/log/xrayl2tp.log"
+  },
+  "dns": {
+      "servers": [
+          "223.6.6.6",
+          "114.114.115.115"
+      ],
+      "queryStrategy": "UseIPv4",
+      "disableCache": false,
+      "serveStale": true,
+      "serveExpiredTTL": 86400,
+      "disableFallback": false,
+      "disableFallbackIfMatch": false,
+      "enableParallelQuery": false,
+      "useSystemHosts": true
+  },
+
+  "api": {
+    "tag": "api",
+    "listen": "127.0.0.1:999",
+    "services": [
+      "HandlerService",
+      "LoggerService",
+      "StatsService",
+      "RoutingService"
+    ]
+  },
+  "inbounds": [
+    {
+      "address": "127.0.0.1",
+      "port": 1000,
+      "protocol": "tunnel",
+      "settings": {
+        "network": "tcp,udp",
+        "followRedirect": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "iptables",
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls"
+        ]
+      }
+    }
+  ],
+  "routing": {
+    "domainStrategy": "IPOnDemand",
+    "rules": [
+              {
+            "type": "field",
+            "tag": "dns-query-udp",
+            "network": "udp",
+            "port": 53,
+            "outboundTag": "direct"
+        },
+        {
+            "type": "field",
+            "tag": "dns-query-tcp",
+            "network": "tcp",
+            "port": 53,
+            "outboundTag": "direct"
+        },
+        {
+            "type": "field",
+            "tag": "bypass-systemd-resolved",
+            "ip": ["127.0.0.53/32"],
+            "network": "tcp,udp",
+            "port": 53,
+            "outboundTag": "direct"
+        },
+      {
+        "type": "field",
+        "tag": "test-tag",
+        "source": [
+          "172.28.0.1"
+        ],
+        "outboundTag": "test-tag"
+      }
+    ]
+  },
+  "outbounds": [
+    {"tag": "direct", "protocol": "freedom", "settings": {}},
+    {
+      "protocol": "freedom",
+      "settings": {
+        "redirect": "127.0.0.1:81"
+      }
+    },
+    {
+      "protocol": "blackhole",
+      "settings": {
+        "response": {
+          "type": "http"
+        }
+      }
+    },
+    {
+      "protocol": "socks",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 19001,
+            "users": [
+              {
+                "user": "CHANGE_ME_USER",
+                "pass": "CHANGE_ME_PASSWORD",
+                "level": 0
+              }
+            ]
+          }
+        ]
+      },
+      "tag": "test-tag"
+    }
+  ]
+}
