@@ -15,6 +15,8 @@
 
 #define L2TP_MAX_PACKET_SIZE 65536
 
+#define L2TP_SEND_AGAIN -2
+
 #define L2TP_V2_PROTOCOL_VERSION ( 1 << 8 | 0 )
 
 #define L2TP_DATASEQ_ALLOW  -1

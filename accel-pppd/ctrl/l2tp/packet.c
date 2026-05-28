@@ -251,14 +251,16 @@ int l2tp_recv(int fd, struct l2tp_packet_t **p, struct in_pktinfo *pkt_info,
 		struct msghdr msg;
 		struct cmsghdr *cmsg;
 		char msg_control[128];
+		int got_pktinfo = 0;
 
+		memset(pkt_info, 0, sizeof(*pkt_info));
 		memset(&msg, 0, sizeof(msg));
 		msg.msg_control = msg_control;
 		msg.msg_controllen = sizeof(msg_control);
 
 		n = recvmsg(fd, &msg, MSG_PEEK);
 		if (n < 0) {
-			if (errno == EAGAIN)
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
 				return -1;
 			log_error("l2tp: recvmsg: %s\n", strerror(errno));
 			return 0;
@@ -267,9 +269,13 @@ int l2tp_recv(int fd, struct l2tp_packet_t **p, struct in_pktinfo *pkt_info,
 		for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
 			if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO) {
 				memcpy(pkt_info, CMSG_DATA(cmsg), sizeof(*pkt_info));
+				got_pktinfo = 1;
 				break;
 			}
 		}
+
+		if (!got_pktinfo && conf_verbose)
+			log_warn("l2tp: IP_PKTINFO is missing in received message\n");
 	}
 
 	buf = mempool_alloc(buf_pool);
@@ -284,7 +290,7 @@ int l2tp_recv(int fd, struct l2tp_packet_t **p, struct in_pktinfo *pkt_info,
 	n = recvfrom(fd, buf, L2TP_MAX_PACKET_SIZE, 0, (struct sockaddr*)&addr, &addr_len);
 	if (n < 0) {
 		mempool_free(buf);
-		if (errno == EAGAIN) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK) {
 			return -1;
 		} else if (errno == ECONNREFUSED) {
 			return -2;
@@ -431,6 +437,8 @@ int l2tp_recv(int fd, struct l2tp_packet_t **p, struct in_pktinfo *pkt_info,
 			}
 
 			attr = mempool_alloc(attr_pool);
+			if (!attr)
+				goto out_err_mem;
 			memset(attr, 0, sizeof(*attr));
 			attr->attr = da;
 			attr->M = !!(avp->flags & L2TP_AVP_FLAG_M);
@@ -557,9 +565,10 @@ int l2tp_packet_send(int sock, struct l2tp_packet_t *pack)
 	mempool_free(buf);
 
 	if (n < 0) {
-		if (errno == EAGAIN) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK) {
 			if (conf_verbose)
-				log_warn("l2tp: buffer overflow (packet lost)\n");
+				log_warn("l2tp: send buffer is full, retry later\n");
+			return L2TP_SEND_AGAIN;
 		} else {
 			if (conf_verbose)
 				log_warn("l2tp: sendto: %s\n", strerror(errno));

@@ -626,20 +626,20 @@ static void send_echo_reply(struct ppp_lcp_t *lcp)
 static void send_echo_request(struct triton_timer_t *t)
 {
 	struct ppp_lcp_t *lcp = container_of(t, typeof(*lcp), echo_timer);
-	struct rtnl_link_stats64 stats;
+	struct rtnl_link_stats64 stats = {};
 	struct lcp_echo_req {
 		struct lcp_hdr_t hdr;
 		uint32_t magic;
 	} __attribute__((packed)) msg;
 
 	if (conf_echo_timeout) {
-		ap_session_read_stats(&lcp->ppp->ses, &stats);
-
-		if (lcp->last_ipackets != stats.rx_packets) {
-			lcp->last_ipackets = stats.rx_packets;
-			lcp->last_echo_ts = _time();
-			lcp->echo_sent = 0;
-			return;
+		if (ap_session_read_stats(&lcp->ppp->ses, &stats) == 0) {
+			if (lcp->last_ipackets != stats.rx_packets) {
+				lcp->last_ipackets = stats.rx_packets;
+				lcp->last_echo_ts = _time();
+				lcp->echo_sent = 0;
+				return;
+			}
 		}
 
 		if (_time() - lcp->last_echo_ts < conf_echo_timeout)
@@ -751,6 +751,11 @@ static void lcp_recv(struct ppp_handler_t*h)
 	buf_len = lcp->ppp->buf_size;
 	if (len < PPP_HEADERLEN) {
 		log_ppp_warn("LCP: short packet received\n");
+		return;
+	}
+
+	if (len > buf_len - 2) {
+		log_ppp_warn("LCP: truncated packet received\n");
 		return;
 	}
 

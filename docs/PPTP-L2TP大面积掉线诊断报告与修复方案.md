@@ -207,9 +207,11 @@ sed -i "s/0.0.0.0/$ip/g" /etc/accel-ppp.conf
 
 ---
 
-## 三、按概率收敛后的候选原因
+## 三、按线上日志进一步收敛后的候选原因
 
-### 3.1 公网全暴露 + 弱入口保护导致建连/认证风暴（最高优先级）
+经过 `183.131.35.88` 日志验证后，第三章只保留仍有线上证据或仍直接影响源码/配置修复的主线。其它“源码上可能发生但本次日志不支持”的项目移到第四章降级/排除项，避免候选原因过多。
+
+### 3.1 公网全暴露 + 弱入口保护 + UDP/1701 探测（最高优先级）
 
 这是当前 `docs/l2` 配置下最需要优先确认的共同压力源。
 
@@ -222,14 +224,15 @@ sed -i "s/0.0.0.0/$ip/g" /etc/accel-ppp.conf
 - `connlimit` 未启用；
 - `max-starting=400` 允许较大的 starting backlog；达到上限后新连接会被拒绝/关闭，但它是背压阀，不是堆积根因；堆积根因通常是认证、协商、控制面或系统资源导致 starting session 不能及时转为 active/finished；
 - PSK 弱，公网 `%any` 接入；
-- strongSwan 只对 IKE 有 DoS 保护，PPTP 和 accel-ppp L2TP/PPP 后续路径仍可能被建连/认证风暴冲击。
+- strongSwan 只对 IKE 有 DoS 保护，PPTP 和 accel-ppp L2TP/PPP 后续路径仍可能被建连/认证风暴冲击；
+- `183.131.35.88` 在 2026-05-22 全天有 227 条 `[UFW BLOCK] ... UDP ... DPT=1701`，说明 L2TP 入口确实被公网探测/拦截。
 
 它可以解释：
 
 - accel-ppp 不重启；
 - PPTP/L2TP 同时受影响；
 - 个别用户不掉；
-- 诱发 L2TP retransmit、LCP Echo、shaper/netlink、`single-session=replace`、starting session 堆积等二级现象。
+- 诱发 `single-session=replace`、starting session 堆积，以及后续 L2TP/LCP/shaper 等二级风险。
 
 可用证据命令（现场无 accel-ppp 私有文件日志时以 journal 为主）：
 
@@ -243,11 +246,52 @@ journalctl -u strongswan-starter --since 'YYYY-MM-DD HH:MM'
 journalctl -k --since 'YYYY-MM-DD HH:MM' --until 'YYYY-MM-DD HH:MM' --no-pager
 ```
 
-若掉线前新连接、认证失败、strongSwan 拦截、PPTP/L2TP connect 激增，应优先处理入口保护。
+当前已经确认公网 UDP/1701 探测存在；但现有日志不能证明强烈认证失败风暴或 strongSwan 直接触发。修复上仍应优先做入口保护和速率限制，因为这是减少重连/替换风暴的上游手段。
 
 ---
 
-### 3.2 L2TP 控制报文重传超限删除 tunnel（高优先级）
+### 3.2 同账号秒级重连触发 `single-session=replace` 批量替换（已被 journal 支持）
+
+当前配置：
+
+```ini
+single-session=replace
+```
+
+`183.131.35.88` 的 `journalctl -u accel-ppp` 已看到同一批 username 在秒级反复断开/建立，并且部分 username 在不同 client IP 间切换。例如 `2026-05-22 04:46` 这一分钟内有 58 条连接建立、53 条断开连接；`04:40-04:49` 十分钟内有 544 条连接建立、936 条断开连接。
+
+因此它不再只是推测，而是当前最明确的线上现象：同账号新连接会主动替换旧连接。需要继续追问的是“为什么同账号会秒级重连”，可能来自客户端拨号器、出口 NAT/运营商链路抖动、公网入口压力或协议层黑洞。
+
+修复方向：
+
+- 增加 replace 诊断日志：old/new session、username、old/new client IP、replace 触发原因；
+- 增加同 username 短时间 replace 计数和告警；
+- 可选增加 replace 冷却/抖动，避免同账号秒级抖动导致旧会话连续被踢；
+- 从配置侧评估是否需要从 `replace` 改为更保守策略，或只对特定业务账号允许 replace。
+
+---
+
+### 3.3 PPTP GRE / L2TP UDP / 防火墙 / 上游网络抖动（仍需保留）
+
+PPTP 控制面是 TCP 1723，数据面依赖 GRE；L2TP/IPSec 依赖 UDP 500/4500/1701 与内核 xfrm/strongSwan 状态。公网环境下，如果 GRE、UDP、防火墙、上游链路或 NAT 状态异常，会出现：
+
+- PPTP/L2TP 都有掉线；
+- 进程不重启；
+- 个别用户不掉；
+- 掉线集中在某些来源、地区、运营商或客户端设备；
+- 同一 username 在不同 client IP 间快速切换。
+
+当前线上检查已经排除/降低了一部分：
+
+- `nf_conntrack_count=125437`、`nf_conntrack_max=25000000`，不支持 conntrack 表耗尽；
+- `pptp`、`gre`、`l2tp_ppp`、`l2tp_core`、`xfrm_user` 模块已加载，不支持内核模块缺失；
+- 当天未见 conntrack/netlink/buffer 明确内核告警。
+
+但上游 ACL、GRE/UDP 实际丢包、客户端出口 NAT/运营商抖动无法仅靠当前 journal 排除，仍需抓包或外部链路侧证据。
+
+---
+
+### 3.4 L2TP 控制面源码稳健性问题（作为修复方向保留，不作为已证根因）
 
 当前配置：
 
@@ -264,11 +308,11 @@ retransmit=6
 1 + 2 + 4 + 8 + 16 + 32 + 64 ≈ 127 秒
 ```
 
-如果 UDP 丢包、ACK 延迟、系统调度延迟、send buffer 压力、iptables/conntrack 压力或入口风暴存在，L2TP tunnel 会因控制 ACK 长时间收不到而被删除。一个 L2TP tunnel 下可能有多个 session，因此能解释“一片一片掉”。
+如果 UDP 丢包、ACK 延迟、系统调度延迟、send buffer 压力、iptables 压力或入口风暴存在，L2TP tunnel 会因控制 ACK 长时间收不到而被删除。一个 L2TP tunnel 下可能有多个 session，因此能解释“一片一片掉”。
 
 需要明确 `[l2tp] timeout` 的语义：它是 L2TP tunnel/session **建立阶段**的协商超时。源码中 tunnel 建立成功后会删除 `timeout_timer`，已建立 tunnel 的存活不靠 `timeout`。已建立 tunnel 的保活/控制面容忍度主要由 `hello-interval` 与可靠控制报文重传参数 `rtimeout`、`rtimeout-cap`、`retransmit` 决定。
 
-证据。当前线上没有私有 accel-ppp 日志，以下关键词只能在启用文件日志或更高详细级别 journal 后确认：
+但当前线上日志不能证明该项已经发生：`/var/log/accel-ppp/*.log` 为空，`journalctl -u accel-ppp` 没有 L2TP 内部日志。因此它从“高优先级候选根因”降为“源码稳健性修复方向”。后续只有启用有效日志或抓包后看到以下关键词，才可重新提升为直接根因：
 
 ```bash
 journalctl -u accel-ppp --since 'YYYY-MM-DD HH:MM' --until 'YYYY-MM-DD HH:MM' --no-pager | grep -Ei "l2tp|retransmission|no acknowledgement|deleting tunnel|HELLO|buffer overflow|packet lost|sendto"
@@ -284,7 +328,7 @@ l2tp: buffer overflow (packet lost)
 
 ---
 
-### 3.3 L2TP `sendto(EAGAIN)` 被记为 packet lost，放大重传（高优先级放大器）
+同时保留源码修复点：L2TP `sendto(EAGAIN)` 被记为 packet lost 且返回成功。
 
 代码路径：`accel-pppd/ctrl/l2tp/packet.c`。
 
@@ -307,34 +351,7 @@ dmesg -T | grep -Ei "udp|buffer|drop|netlink|conntrack"
 
 ---
 
-### 3.4 PPTP GRE / L2TP UDP / 防火墙 / conntrack / 上游网络共同抖动（高优先级）
-
-PPTP 控制面是 TCP 1723，数据面依赖 GRE；L2TP/IPSec 依赖 UDP 500/4500/1701 与内核 xfrm/strongSwan 状态。公网环境下，如果 GRE、UDP、conntrack、防火墙、上游链路或 NAT 状态异常，会出现：
-
-- PPTP/L2TP 都有掉线；
-- 进程不重启；
-- 个别用户不掉；
-- 掉线集中在某些来源、地区、运营商或客户端设备。
-
-特别注意：`entrypoint.sh` 放通 TCP 1723，但没有显式放通 GRE `proto 47`。如果宿主 INPUT/FORWARD 默认策略为 DROP/REJECT，或安全组/上游 ACL 未放通 GRE，则 PPTP 数据面会确定性失败；如果宿主默认 ACCEPT 或已有规则放通 GRE，则该项不是必现故障，需要用防火墙规则和抓包确认。
-
-证据：
-
-```bash
-iptables -S INPUT
-iptables -S FORWARD
-iptables -t nat -S
-iptables -t mangle -S
-sysctl net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max
-lsmod | grep -E 'gre|pptp|conntrack|xfrm'
-tcpdump -ni any 'tcp port 1723 or proto 47 or udp port 500 or udp port 4500 or udp port 1701'
-journalctl -u accel-ppp --since 'YYYY-MM-DD HH:MM' --until 'YYYY-MM-DD HH:MM' --no-pager | grep -Ei "pptp|GRE|read|write|connection reset|broken pipe|lcp: no echo reply|l2tp|no acknowledgement|packet lost"
-dmesg -T | grep -Ei "nf_conntrack|conntrack|gre|pptp|l2tp|udp|xfrm|drop|buffer"
-```
-
----
-
-### 3.5 PPP LCP Echo 批量超时（中高优先级）
+### 3.5 LCP Echo / 接口统计健壮性问题（作为源码修复方向保留，不作为已证根因）
 
 当前配置：
 
@@ -346,11 +363,13 @@ lcp-echo-failure=10
 
 当前代码中，`lcp-echo-timeout` 非 0 时会先基于入站包统计判断是否需要发 Echo；超过 timeout 后才按 interval 发 Echo；发送 Echo 后仍会用 `lcp-echo-failure` 作为断线阈值。这与 man page 的“timeout 模式下 failure 不使用”描述不完全一致。
 
-LCP Echo 是 PPTP/L2TP 共同 PPP 层出口。业务流量黑洞、GRE/UDP 异常、系统 timer 延迟，都可能最终表现为 `lcp: no echo reply`。
+LCP Echo 是 PPTP/L2TP 共同 PPP 层出口。业务流量黑洞、GRE/UDP 异常、系统 timer 延迟，都可能最终表现为 `lcp: no echo reply`。但当前线上日志没有 LCP 内部终止原因，不能证明本次直接由 LCP Echo 超时触发。
 
 源码中还有一个需要注意的交互风险：`send_echo_request()` 在 `lcp-echo-timeout` 模式下调用 `ap_session_read_stats()` 后没有检查返回值，随后直接读取 `stats.rx_packets`。如果 `ap_session_read_stats()` 失败，`stats` 可能未初始化，可能导致 Echo 判断异常：本不应发 Echo 时发了 Echo，或本应发 Echo 时跳过。若日志中出现 `failed to get interface statistics`，不仅要按 netlink/accounting 问题看，也要联想到 LCP Echo timeout 判断可能被干扰。
 
-证据。现有 journal 只能看到 `pppd` 连接/断开，不含完整 accel-ppp 内部终止原因；以下关键词需在 journal 有对应输出或启用私有日志后确认：
+因此保留的不是“LCP Echo 批量超时”这个根因，而是源码健壮性修复：`send_echo_request()` 应检查 `ap_session_read_stats()` 返回值，避免统计读取失败时使用未初始化 `stats` 影响 Echo 判断。
+
+若后续启用有效日志，以下关键词才作为直接证据：
 
 ```bash
 journalctl -u accel-ppp --since 'YYYY-MM-DD HH:MM' --until 'YYYY-MM-DD HH:MM' --no-pager | grep -Ei "lcp.*echo|lcp: no echo reply|echo.*timeout|TERM_LOST_CARRIER|terminate"
@@ -360,88 +379,6 @@ journalctl -u accel-ppp --since 'YYYY-MM-DD HH:MM' --until 'YYYY-MM-DD HH:MM' --
 
 ---
 
-### 3.6 shaper/tc/netlink 压力（高优先级放大器）
-
-当前启用：
-
-```ini
-[shaper]
-up-limiter=police
-down-limiter=tbf
-rate-limit=20480/20480
-verbose=1
-```
-
-shaper 对每个 session 安装/移除 qdisc/filter，依赖 rtnetlink。批量上线、下线、重连或入口风暴时，它可能放大：
-
-- netlink 操作延迟；
-- `ap_session_read_stats()` 失败；
-- LCP Echo timer 延迟；
-- L2TP 控制面重传；
-- 系统软中断/CPU 压力。
-
-证据。优先查 journal 和内核日志；私有 accel-ppp 日志不存在时，不能仅凭源码路径认定该项已发生：
-
-```bash
-journalctl -u accel-ppp --since 'YYYY-MM-DD HH:MM' --until 'YYYY-MM-DD HH:MM' --no-pager | grep -Ei "shaper|tbf|police|tc|rtnetlink|RTNETLINK|No buffer|cannot|failed|ifb|SIOCGIFINDEX|SIOCSIFFLAGS"
-dmesg -T | grep -Ei "netlink|rtnetlink|tc|qdisc|ifb|buffer|drop"
-tc -s qdisc show
-tc -s filter show
-ip -s link
-```
-
----
-
-### 3.7 `single-session=replace` 批量替换（中高优先级）
-
-当前配置：
-
-```ini
-single-session=replace
-```
-
-当前代码已有等待旧 session finish 的等价逻辑，不再是“缺少 wait previous session 修复”的代码缺陷。但业务语义仍然是：同账号新连接会主动替换旧连接。
-
-公网入口风暴、客户端重拨、GRE/UDP 抖动、LCP Echo 误判，都可能触发同账号重复上线，进而批量踢旧会话。
-
-证据。当前现场 journal 已能看到同 username 在秒级反复断开/建立，且部分 username 在不同 client IP 间切换；这支持“重连风暴触发 `single-session=replace`”而不是证明某个协议内部超时原因：
-
-```bash
-journalctl -u accel-ppp --since 'YYYY-MM-DD HH:MM' --until 'YYYY-MM-DD HH:MM' --no-pager | grep -E '连接建立|断开连接|username='
-```
-
-需要按 username 关联新旧 session。
-
----
-
-### 3.8 `ap_session_read_stats()` 失败导致主动终止（中高优先级，但需确认触发条件）
-
-代码路径：`accel-pppd/session.c`。
-
-当读取接口统计失败时，会记录：
-
-```text
-failed to get interface statistics
-```
-
-并可能触发：
-
-```text
-TERM_NAS_ERROR
-```
-
-这条路径与 netlink、shaper、接口生命周期有关。需要注意：在 `ap_session_timer()` 中主动 `TERM_NAS_ERROR` 的路径只有会话注册了 session timer 才会周期触发，而该 timer 通常需要 `idle_timeout` 或 `session_timeout`。当前 `docs/l2/accel-ppp-tis.conf` 没有配置这两个参数，RADIUS 也未启用，因此该主动终止路径在当前部署下大概率未激活。
-
-但 `ap_session_read_stats()` 仍会被其它路径调用，例如 LCP Echo timeout 判断和 terminate 时的统计读取。若日志中集中出现 `failed to get interface statistics`，它依然是 netlink/接口统计异常的强证据，并可能间接干扰 LCP Echo 判断。
-
-证据。该项需要日志佐证；当前 04:46 窗口 journal 未看到 `netlink` / `buffer` / `conntrack` 相关内核告警：
-
-```bash
-journalctl -u accel-ppp --since 'YYYY-MM-DD HH:MM' --until 'YYYY-MM-DD HH:MM' --no-pager | grep -Ei "failed to get interface statistics|TERM_NAS_ERROR|terminate"
-dmesg -T | grep -Ei "netlink|rtnetlink|buffer|drop|tc|qdisc|NETDEV|ifb"
-```
-
----
 
 ## 四、降级或基本排除的候选原因
 
@@ -627,14 +564,14 @@ dmesg -T | grep -Ei "oom|fork|too many open files|hung task|soft lockup|resource
 
 | 候选问题 | 当前概率 | 当前判断 |
 |---------|---------|---------|
-| 公网全暴露 + 弱入口保护 + connlimit 未启用 | 高 | 最高优先级共同压力源 |
-| L2TP 控制报文重传超限 | 中高 | 能解释 tunnel 级批量掉线，但当前无私有日志直接证明 |
-| L2TP `EAGAIN packet lost` | 中 | 控制面重传问题放大器，需日志或抓包确认 |
-| PPTP GRE / L2TP UDP / 防火墙 / conntrack / 上游抖动 | 高 | 符合 PPTP/L2TP 同时掉、个别不掉 |
-| PPP LCP Echo 批量超时 | 中 | PPTP/L2TP 共同 PPP 层掉线出口，当前无内部终止原因日志证明 |
-| shaper/tc/netlink 压力 | 中低 | 批量上下线/重连时的放大器；04 点和当天 journal 未见明确 shaper/netlink/接口统计告警 |
-| `single-session=replace` 批量替换 | 高 | journal 已见同 username 秒级反复断开/建立和跨 client IP 切换 |
-| `ap_session_read_stats()` 失败 | 低/中 | 当前配置下主动终止 timer 大概率未激活；当天 journal 未见 `failed to get interface statistics` |
+| 同账号秒级重连触发 `single-session=replace` 批量替换 | 已确认/高 | journal 已见同 username 秒级反复断开/建立和跨 client IP 切换，是当前最明确的线上现象 |
+| 公网全暴露 + 弱入口保护 + UDP/1701 探测 | 高 | 已见 UDP/1701 UFW BLOCK；作为上游压力源和入口保护修复主线保留 |
+| PPTP GRE / L2TP UDP / 防火墙 / 上游抖动 | 中高 | conntrack 表耗尽和模块缺失已排除；上游 ACL、GRE/UDP 丢包、客户端出口抖动仍需抓包/外部证据 |
+| L2TP 控制面源码稳健性 | 中/修复项 | 当前无日志证明重传超限已发生，但 `EAGAIN` 语义、socket buffer、队列上限仍值得修复 |
+| LCP Echo / 接口统计健壮性 | 中/修复项 | 当前无日志证明 LCP Echo 批量超时；保留 `ap_session_read_stats()` 返回值检查修复 |
+| shaper/tc/netlink 压力 | 低/中低 | 04 点和当天 journal 未见 shaper/netlink/接口统计告警；仅作为批量重连放大器和性能优化项 |
+| conntrack 表耗尽 | 排除 | 当前 `nf_conntrack_count=125437`、`nf_conntrack_max=25000000`，且无 conntrack 告警 |
+| GRE/PPTP/L2TP 内核模块缺失 | 排除 | `pptp`、`gre`、`l2tp_ppp`、`l2tp_core`、`xfrm_user` 已加载 |
 | TPROXY/xray/策略路由异常 | 排除 | 已由现场信息排除，不作为本次主线 |
 | `ip-up.local` / `ip-down.local` 慢脚本 | 低/中低 | 实际脚本很轻，仅保留日志系统/磁盘风险 |
 | TIS reload/allow-file 异常 | 中低 | 主要影响 L2TP 新认证，不解释 PPTP 已在线掉线 |
@@ -678,6 +615,26 @@ dmesg -T | grep -Ei "oom|fork|too many open files|hung task|soft lockup|resource
 
 以下内容基于当前工作区源码进一步复核，重点列出原诊断链路之外仍可能放大 PPTP/L2TP 大面积掉线的问题和修复方向。注意：第九章是源码风险和工程修复建议，不等同于本次线上 04:46 窗口已被日志证明的直接根因。
 
+### 9.0 第九章审核结论和上线分级
+
+对第九章修复方向再次审核后的总体结论是：**大方向正确，绝大多数问题确实存在或具备合理风险依据，整体符合正常 L2TP/PPTP/PPP 工程实现思路；但不能把本章所有建议当成一次性可直接上线的补丁清单**。其中一部分是低风险明确 bugfix，一部分会改变协议时序、队列行为、session 生命周期或 shaper 异步执行模型，必须压测和灰度。
+
+按风险和上线方式分为四类：
+
+| 类别 | 修复项 | 审核结论 |
+|------|--------|----------|
+| 明确 bugfix / 低风险小补丁 | LCP Echo `ap_session_read_stats()` 返回值检查、shaper IFB `idx` 先 remove 后 free、`idx_map` 使用 `1UL`、L2TP/PPP OOM 和长度检查、关键指标和日志 | 建议优先修，通常不影响正常 L2TP/PPTP/PPP 使用 |
+| 配置能力 / 可观测性增强 | L2TP UDP sndbuf/rcvbuf 配置、PPTP echo/TCP keepalive、L2TP/shaper/replace 诊断 CLI 和统计 | 可上线但默认应保守或关闭，生产按并发和内存预算灰度启用 |
+| 协议状态机和队列语义改造 | L2TP `EAGAIN` 非致命 backpressure、send_queue/rtms_queue 上限、peer-window-cap、HELLO 去重/降敏、ICRQ/OCRQ 拒绝语义、LCP Echo 防抖/jitter | 方向正确，但会改变控制面时序，必须做大并发、弱网、重传和兼容性压测 |
+| 架构和生命周期改造 | shaper netlink 异步化、`rtnl_talk()` timeout、tunnel 分批清理、`single-session=replace` 移出全局锁、pppd_compat 队列生命周期 | 风险最高，必须单独设计、灰度和保留回滚方案 |
+
+需要特别注意：
+
+- 第九章提出的链路 A/B 仍是“源码层面可能放大链路”，不是当前线上 journal 已证明的直接根因；
+- `EAGAIN`、队列上限、HELLO 降敏、replace cooldown、shaper timeout/异步化等改动如果实现不当，可能在大量 L2TP/PPTP 用户场景下引入新的接入失败、误踢、队列堆积、内存压力或 TC 规则残留；
+- 任何涉及 L2TP `Ns/Nr`、可靠控制消息丢弃、PPP Echo 判死、session 引用生命周期、IFB idx 复用的改动，都不应直接生产全量上线；
+- 推荐推进方式是：先做明确 bugfix 和观测增强，再做可配置灰度项，最后单独推进协议状态机和架构改造。
+
 ### 9.1 L2TP `sendto(EAGAIN)` 不应被当作发送成功（最高优先级）
 
 代码路径：`accel-pppd/ctrl/l2tp/packet.c`。
@@ -717,6 +674,19 @@ UDP send EAGAIN
 
 这是比单纯调大 `rtimeout` 更根本的 L2TP 控制面可靠性修复。
 
+> **第三轮审核修订**：
+>
+> 1. `EAGAIN` 不能简单映射为 `-1`（fatal error），因为 `l2tp_tunnel_disconnect()` 会删除整个 tunnel，误判致命错误比静默丢弃后果更严重。应定义三类返回值：
+>    - `0`：发送成功；
+>    - `L2TP_SEND_AGAIN = -2`：socket 暂时不可写，非致命；
+>    - `-1`：真正 fatal send error（如 `EPIPE`、`ENOTCONN`）。
+>
+> 2. `push_sendqueue()` 遇到 `L2TP_SEND_AGAIN` 时应停止本轮发送、不移动 packet 到 `rtms_queue`、不推进 `Ns`，等待 socket 恢复可写后重新尝试。
+>
+> 3. EPOLLOUT 方案可行：triton 已支持读写事件共存（`MD_MODE_WRITE`），其他模块（如 `ipoe`）已有使用先例。实现路径为：`EAGAIN` 时注册 `MD_MODE_WRITE`，write-ready 回调中重新 flush `send_queue`，写完后恢复 `MD_MODE_READ`。
+>
+> 4. 风险评估：EPOLLOUT 方案增加一次系统调用开销，但对公网风暴场景（短时大量 EAGAIN）收益远大于开销。需注意 write-ready 回调中如果再次遇到 EAGAIN，应重新注册而非无限循环。
+
 ### 9.2 L2TP UDP socket buffer 应支持显式配置
 
 代码路径：`accel-pppd/ctrl/l2tp/l2tp.c`。
@@ -752,6 +722,8 @@ net.core.rmem_max
 
 注意：调大 UDP buffer 只是缓解，不能替代 9.1 中 `EAGAIN` 语义修复。
 
+审核补充：该项作为“配置能力”是合适的，但不建议默认直接使用 4MB。Linux 可能对 `SO_SNDBUF/SO_RCVBUF` 做倍增和上限裁剪，且 per-tunnel socket 若按数千 tunnel 计算会带来明显内存压力。建议默认保持系统默认值，生产先从 512KB/1MB 级别灰度，并结合在线 tunnel 数、RSS、`net.core.rmem_max/wmem_max` 和 `getsockopt()` 回读值评估。
+
 ### 9.3 L2TP 控制消息队列缺少硬上限
 
 代码路径：`accel-pppd/ctrl/l2tp/l2tp.c`。
@@ -781,6 +753,21 @@ peer-window-cap=64
 - 新建 session 请求在队列高水位时 backpressure；
 - 超限时记录 peer、tid、队列深度和消息类型。
 
+> **第三轮审核修订**：
+>
+> 1. 队列上限不能实现为“队列满就统一丢弃”。`StopCCN`、`CDN` 等关闭类控制消息是 L2TP 正常释放资源和避免 peer 持续重传的必要消息，简单丢弃会放大对端重传，并可能违反 RFC 2661 对控制消息可靠传输的设计意图。
+>
+> 2. 建议按消息类型分级：
+>    - **最高优先级**：`StopCCN`、`CDN`、对已存在控制消息的 ACK，不应因普通队列水位直接丢弃；
+>    - **中优先级**：`SCCRP/SCCCN/ICRP/ICCN/OCRP/OCCN` 等状态推进消息，应尽量发送，但在异常高水位时可以触发限流或拒绝新建 session；
+>    - **低优先级**：`HELLO`，可以去重、跳过或延后。
+>
+> 3. `peer-window-cap` 是本端发送策略限制，协议上可以小于 peer 声明窗口；但不要过低，否则会人为降低 tunnel 吞吐，批量上线时反而拉长控制面排队时间。建议默认不低于 `16`，生产值可在 `32~256` 之间按规模压测。
+>
+> 4. 对新建 `ICRQ/OCRQ` 的 backpressure 优先级高于丢弃已排队的关闭类消息；也就是说，队列高水位时应优先拒绝/延后“新建”，而不是阻断“释放”。
+
+审核补充：本地 `peer-window-cap` 不违背协议，本端可以少用对端声明的 receive window；但不能静默丢弃关键可靠控制消息。队列高水位时应优先对新建 session 做 backpressure/拒绝，对 HELLO 做去重或跳过，StopCCN/CDN/SCCRQ/ICRQ/ICRP/ICCN 等关键控制消息应尽量保留或返回明确错误。该项必须通过大并发 L2TP、弱网、ACK 延迟和 peer window 满场景压测。
+
 ### 9.4 L2TP rtimeout/HELLO timer 应增加 jitter
 
 当前多个 tunnel 若在相近时间建立或同时遭遇丢包，会按相同周期同步重传：
@@ -798,6 +785,8 @@ peer-window-cap=64
 - hello-interval 周期可增加轻微 jitter。
 
 该项不能解决根因，但能降低批量同时触发的峰值。
+
+审核补充：jitter 建议先作用于首次 HELLO、首次 LCP Echo 或低优先级保活，避免一开始就改变核心 retransmit 语义。HELLO 降敏的副作用是真实死 tunnel 发现可能变慢，因此应配置化或采用很小抖动范围。
 
 ### 9.5 LCP Echo 中 `ap_session_read_stats()` 返回值未检查（高优先级）
 
@@ -841,6 +830,10 @@ if (conf_echo_timeout) {
 
 关键语义：只有成功读取接口统计时，才用 `rx_packets` 刷新 LCP activity。
 
+> **第三轮审核结论**：该修复方向成立且风险低。`ap_session_read_stats()` 失败时，adaptive Echo 应退化为普通 LCP Echo，而不是使用未初始化统计值继续做 adaptive 判断。这符合 RFC 1661 对 LCP Echo 的语义：Echo 是链路活性检测机制，接口统计只是本实现的本地优化，不应改变协议正确性。
+
+审核补充：这是明确 bugfix，低风险，适合第一批修复。修复后统计读取失败时不会再错误刷新 activity，部分原本被未初始化值“误保活”的异常 session 可能更快进入 LCP Echo 检测路径，这是正确行为，不应视为负面影响。
+
 ### 9.6 LCP Echo 判死前需要高负载防抖
 
 triton context 内当前处理顺序是 timer 优先于 fd handler。因此在高负载下可能出现：
@@ -867,6 +860,18 @@ Echo Reply 已到达 fd
 if (lcp->ppp->ses.terminating || lcp->ppp->ses.terminated)
     return;
 ```
+
+> **第三轮审核修订**：
+>
+> 1. grace window 应与 `lcp-echo-interval`、`lcp-echo-failure` 关联，不能固定加很大的宽限，否则会显著延迟真实故障检测。建议初始值取 `min(2s, lcp-echo-interval / 10)`，或只在检测到 worker/event-loop 延迟超过阈值时临时启用。
+>
+> 2. 判死逻辑更稳妥的条件是：“`echo_sent > failure` 且距离最后一次 Echo Request 已超过 `interval + grace`，且最近没有数据/控制输入活动”。这样能覆盖“Echo Reply 已到 fd 但 handler 尚未执行”的窗口。
+>
+> 3. `send_echo_request()` 开头跳过 `terminating/terminated` session 是合理防御，但需确认其它路径仍有 termination timeout/cleanup 兜底，避免因跳过 timer 导致异常 session 永久挂起。
+>
+> 4. 不建议为这个问题调整 triton 全局“timer 优先于 fd handler”的调度顺序；全局调度语义影响面过大，应优先在 PPP/LCP 层做局部防抖。
+
+审核补充：防抖方向合理，但 grace window 不宜过大，否则会延迟真实死链路回收。建议固定很小窗口或配置化灰度，目标是降低高负载下“Echo Reply 已到 fd 但 timer 先执行”的误杀，而不是掩盖真实链路故障。
 
 ### 9.7 shaper/rtnetlink 同步阻塞是重要放大器
 
@@ -911,6 +916,18 @@ shaper 在 session 生命周期热路径中同步执行 TC/rtnetlink 操作：
 3. 记录 netlink 操作耗时、ifindex、ifname、session id、errno。
 4. time-range/change-all 分批处理，避免一次唤醒所有 session。
 5. 中期将 shaper install/remove 移到专用 worker queue，限制并发。
+
+> **第三轮审核修订**：
+>
+> 1. `rtnl_talk()` 超时不是简单“返回失败”即可。超时发生时，用户态不知道内核是否已经执行了部分 TC 操作，可能出现“用户态认为失败、内核实际成功”或“部分成功”的状态不一致。因此超时后必须关闭并丢弃当前 netlink socket，不得放回缓存；后续应通过重新 dump/核对 TC 状态或 deferred cleanup 收敛。
+>
+> 2. shaper 异步化不宜作为第一阶段普通修复。异步 install 会产生 session 已上线但限速尚未安装的窗口；异步 remove 会延长 IFB/class/filter 占用时间，并与 `idx` 复用逻辑耦合。更稳妥顺序是：先加耗时统计、超时保护、分批限流和失败回滚，再评估专用 worker queue。
+>
+> 3. install 失败的默认策略需要明确：如果限速是强制计费/风控能力，建议默认终止 session 或阻止上线；如果限速只是 best-effort，可配置为允许上线但记录告警。不能在没有配置语义的情况下静默放行。
+>
+> 4. remove 失败不应阻塞 session 永久结束，但必须进入 deferred cleanup/retry，并记录 ifindex、ifname、idx、TC handle、errno 和耗时，避免残留状态影响后续用户。
+
+审核补充：建议分阶段推进。第一阶段只加耗时统计、errno、warning 和慢 handler 指标，风险最低；第二阶段再增加 `nl-timeout-ms`，并注意 timeout 后内核侧操作可能已成功、旧 ACK 不能污染后续 netlink 请求；第三阶段才考虑 shaper 专用 worker queue。异步化涉及 session 生命周期、ifindex 复用、idx 复用和 deferred cleanup，不能直接全量上线。
 
 ### 9.8 shaper IFB `idx` 释放顺序存在竞态
 
@@ -959,6 +976,16 @@ pthread_rwlock_unlock(&shaper_lock);
 
 如果未来 shaper 异步化，idx 必须等异步 remove 完成后才能释放。
 
+> **第三轮审核修订**：
+>
+> 1. 调整顺序时不要在持有 `shaper_lock` 的情况下执行 `remove_limiter()`，因为 TC/netlink 操作可能阻塞，持锁执行会放大全局 shaper 临界区。
+>
+> 2. 推荐顺序是：先在无 `shaper_lock` 状态下执行 `remove_limiter()`，随后短暂加写锁 `free_idx()` 并从链表删除。
+>
+> 3. 该方案的副作用是批量 finishing 期间 idx 释放会延后，可能短暂耗尽 IFB idx；但这比“老 session 误删新 session limiter”更可控。若规模很大，应配合 idx 水位监控和 deferred cleanup。
+
+审核补充：这是明确竞态修复，建议优先处理。实现时不要持有 `shaper_lock` 执行 netlink 操作，建议先保存 `idx` 到局部变量，完成 `remove_limiter(ses, idx)` 后再进入锁内 `free_idx(idx)` 和删除列表项。
+
 ### 9.9 `remove_limiter()` 删除失败不应静默吞掉
 
 当前 `remove_limiter()` 对 `remove_root()`、`remove_ingress()`、`remove_htb_ifb()` 等删除操作的失败处理不足，调用者也通常忽略返回值。
@@ -997,6 +1024,18 @@ tcp-keepcnt=3
 - PPTP echo 检测 TCP 控制面；
 - PPP LCP Echo 检测 GRE/PPP 数据面。
 
+> **第三轮审核修订**：
+>
+> 1. 不建议无条件强制启用 PPTP echo。PPTP echo 检测的是 TCP 控制面；在部分 NAT、运营商链路或中间设备异常场景下，可能出现 GRE/PPP 数据面仍可用但控制面 echo 抖动，导致比 LCP Echo 更早断开仍可工作的会话。
+>
+> 2. 如果启用，建议从更保守参数开始，例如 `echo-interval=60`、`echo-failure=3~5`，并结合现场掉线窗口抓包确认 PPTP Echo Request/Reply 行为。`30/3` 可作为较敏感配置，但不应作为默认强制值。
+>
+> 3. TCP keepalive 也不应默认强制启用。它依赖内核 TCP 保活语义，穿越 NAT 时可能改善空闲连接保活，也可能因为 NAT 映射、运营商设备或防火墙策略导致误判。建议作为显式可选配置，并记录实际内核 keepalive 参数。
+>
+> 4. PPTP echo 与 LCP Echo 同时启用时，最终断线由更早判定失败的一层触发。运维文档需明确：PPTP echo 是控制面健康检查，LCP Echo 是 PPP/GRE 数据面健康检查，二者不是互相替代关系。
+
+审核补充：该项应定位为控制面死连接清理和可观测性增强，不是 GRE/PPP 数据面稳定性的替代修复。`echo-interval=30`、`echo-failure=3` 对弱网、跨 NAT、慢链路用户可能偏激进，建议灰度启用并观察误断率；TCP keepalive 也应作为可选配置增强。
+
 ### 9.11 triton timer 毫秒转纳秒存在 bug
 
 代码路径：`accel-pppd/triton/timer.c`。
@@ -1022,6 +1061,10 @@ tcp-keepcnt=3
 ```
 
 LCP Echo、L2TP rtimeout 这类整数秒 timer 通常 `period % 1000 == 0`，不受影响；但所有非整秒 timer 都应单独审计。
+
+> **第三轮审核结论**：这是明确源码 bug，但影响范围主要是非整秒 timer。整数秒 timer 不受影响，因此不能把当前 PPTP/L2TP 批量掉线直接归因于该 bug。修复时应同时审计使用毫秒级 period 的调用点，并在 `triton_timer_mod()` 附近补充注释，明确 `period` 单位是毫秒、`tv_nsec` 单位是纳秒。
+
+审核补充：这是明确 bugfix，但影响面是 triton 全局 timer。修复前应全局搜索所有 `period` 非 1000 整倍数的 timer，确认是否存在依赖旧错误行为的路径，并做回归测试。
 
 ### 9.12 建议新增诊断指标和 CLI
 
@@ -1066,33 +1109,264 @@ session event 耗时：
 
 超过 100ms 的 handler 建议打印 warning，便于定位批量上下线时的慢点。
 
+> **第三轮审核修订**：
+>
+> 1. `show l2tp tunnels` 在 1000+ tunnel 场景下不能一次性无过滤全量输出，否则 CLI 本身可能成为控制面压力源。应支持分页、过滤和 TopN，例如按 `send_queue_len`、`rtms_queue_len`、`retransmit`、`last_ack_age` 排序。
+>
+> 2. session event 耗时监控应默认轻量化：只维护原子计数、最大值、滑动窗口均值或直方图，不应为每个 session 保留长历史列表。
+>
+> 3. 慢 handler warning 必须限频，并且阈值可配置；建议默认只在超过较高阈值时打印日志，低成本指标可一直保留。
+>
+> 4. 对外观测建议分层：CLI 用于现场交互诊断；SNMP/Prometheus/文本状态文件用于持续监控；不建议把高频内部队列指标塞入 RADIUS Accounting。
+
 ### 9.13 新增修复优先级建议
 
-第一阶段，低风险小补丁：
+第一阶段，明确 bugfix 和低风险观测增强：
 
 1. 修复 LCP Echo `ap_session_read_stats()` 返回值未检查；
-2. 修复 triton timer 毫秒转纳秒换算；
-3. 修复 shaper IFB idx 释放顺序；
-4. 增加 L2TP UDP sndbuf/rcvbuf 配置；
-5. 增加关键 EAGAIN/netlink/queue 指标。
+2. 修复 shaper IFB idx 释放顺序；
+3. 修复 shaper `idx_map` 位移使用 `1UL`；
+4. 补齐 L2TP/PPP 报文 OOM 和长度检查；
+5. 增加关键 EAGAIN/netlink/queue/replace 指标；
+6. 增加 shaper install/remove、`rtnl_talk()`、session event 慢日志；
+7. 修复 triton timer 毫秒转纳秒换算，但需先审计所有非整秒 timer 并做全局回归。
 
-第二阶段，协议可靠性修复：
+第二阶段，默认保守的配置能力和轻量协议增强：
 
-1. 修复 L2TP `EAGAIN` 被当成发送成功的问题；
-2. L2TP send_queue/rtms_queue 增加上限；
+1. 增加 L2TP UDP sndbuf/rcvbuf 配置能力，但默认保持系统默认值，不默认 4MB；
+2. PPTP echo/TCP keepalive 作为可选配置灰度启用，参数不宜激进；
+3. HELLO pending 去重和首次 hello/LCP Echo timer 轻微 jitter；
+4. `remove_limiter()` 对非 `ENOENT` 错误补 warning 和统计；
+5. ICRQ/OCRQ 超限时在能安全解析 peer sid 的前提下尽量返回 CDN，并配合入口限速；
+6. ICRQ/OCRQ 状态和模式判断收紧；
+7. 同一 tunnel 内检查 `peer_sid` 唯一性。
+
+第三阶段，必须压测/灰度的协议状态机修复：
+
+1. 修复 L2TP `EAGAIN` 被当成发送成功的问题，但必须实现为非致命 backpressure，不可简单返回 fatal error；
+2. L2TP send_queue/rtms_queue 增加上限和 backpressure；
 3. peer receive window 增加本地 cap；
-4. HELLO 去重；
-5. rtimeout/hello timer 增加 jitter。
+4. rtimeout/hello/LCP Echo timer 周期性 jitter；
+5. LCP Echo 判死前 grace window；
+6. tunnel 删除时分批清理 session；
+7. L2TP read loop 加处理预算。
 
-第三阶段，架构稳健性：
+第四阶段，架构稳健性和生命周期改造：
 
 1. `rtnl_talk()` 增加 timeout；
 2. shaper netlink 操作异步化或限流；
-3. tunnel 删除时分批清理 session；
-4. L2TP read loop 加处理预算；
+3. `single-session=replace` 拆出全局锁外执行并增加 cooldown/等待超时；
+4. `pppd_compat` 脚本超时、队列取消和 NULL 防御；
 5. 完善 per-tunnel/per-session 诊断 CLI。
 
-### 9.14 新增可能根因链路
+审核补充：第三、第四阶段不应与第一阶段小补丁混合成一个大变更。特别是 L2TP `EAGAIN` 状态机、队列上限、shaper timeout/异步化、`single-session=replace` 生命周期调整，必须经过大量 L2TP/PPTP 并发拨号、弱网丢包、重传、批量上下线、shaper time-range/change-all 和长稳压测。
+
+### 9.14 继续补充的源码修复点
+
+以下是进一步读代码后建议补充的修复点，重点目标不是证明它们已触发本次事故，而是降低公网风暴、同账号重连和批量上下线时的自放大风险。
+
+#### 9.14.1 L2TP `HELLO` 不应在拥塞时成为删除 tunnel 的主因
+
+代码路径：`accel-pppd/ctrl/l2tp/l2tp.c`：`l2tp_send_HELLO()`、`l2tp_tunnel_send()`、`l2tp_rtimeout()`。
+
+当前 `HELLO` 作为普通可靠控制消息进入 `send_queue/rtms_queue`，若 peer window 满、ACK 延迟或本端 socket 短时拥塞，`HELLO` 也会参与重传计数；超过 `retransmit` 后 `l2tp_rtimeout()` 删除整个 tunnel。
+
+建议：
+
+- 如果 `rtms_queue` 非空或 send queue 高水位，跳过本轮 HELLO，避免低优先级保活与业务控制包竞争；
+- 同一 tunnel 只允许一个 pending HELLO，重复 HELLO 去重；
+- 因 HELLO 触发的超时可使用更宽松阈值或单独计数，避免把短时控制面拥塞直接升级为 tunnel 删除；
+- 指标中区分 “HELLO retransmit timeout” 和 “业务控制包 retransmit timeout”。
+
+副作用：真实死 tunnel 的发现可能变慢，因此应只对 HELLO 降敏，不影响 StopCCN/CDN/SCCRQ/ICRQ 等关键控制消息。
+
+#### 9.14.2 ICRQ/OCRQ 超限时不要静默丢弃，应尽量发送 CDN
+
+代码路径：`accel-pppd/ctrl/l2tp/l2tp.c`：`l2tp_recv_ICRQ()`、`l2tp_recv_OCRQ()`、`l2tp_tunnel_send_CDN()`。
+
+当前在 `ap_shutdown`、`max-starting`、`max-sessions`、`connlimit` 命中时直接 `return 0`。对端看起来像控制包丢失，可能持续重传 ICRQ/OCRQ，把容量不足放大成控制面重传风暴。
+
+建议：
+
+- 已能解析 `Assigned_Session_ID` 时，返回 CDN，Result Code 使用资源不足/管理拒绝语义；
+- 对无效请求仍可丢弃，但需 rate-limit 日志；
+- 增加计数：`icrq_dropped_max_starting`、`icrq_rejected_max_sessions`、`icrq_rejected_connlimit`。
+
+副作用：短期下行控制包会增加；部分客户端收到明确拒绝后可能立即重试，需要配合入口限速或客户端退避。
+
+#### 9.14.3 ICRQ/OCRQ 状态和模式判断需要收紧
+
+代码路径：`accel-pppd/ctrl/l2tp/l2tp.c`：`l2tp_recv_ICRQ()`、`l2tp_recv_OCRQ()`。
+
+当前判断形如：
+
+```c
+if (conn->state != STATE_ESTB && conn->lns_mode)
+if (conn->state != STATE_ESTB && !conn->lns_mode)
+```
+
+这只在“非 ESTB 且某模式”下拒绝。建议复核 LNS/LAC 模式语义，改为同时满足：
+
+- tunnel 必须 `STATE_ESTB`；
+- 消息类型必须符合当前 tunnel 模式；
+- 错误模式/错误状态返回明确日志和可选 CDN。
+
+这能减少乱序、延迟或异常设备在半建立 tunnel 中创建 PPP session 的机会。
+
+#### 9.14.4 同一 tunnel 内应检查 `peer_sid` 唯一性
+
+代码路径：`accel-pppd/ctrl/l2tp/l2tp.c`：`l2tp_tunnel_alloc_session()`、`l2tp_recv_ICRQ()`、`l2tp_recv_OCRQ()`；当前 `sess_cmp()` 只按本地 `sid` 索引。
+
+正常 L2TP Ns/Nr 去重能挡住同一控制包重传，但异常 peer 若用新 Ns 重发同一 call，可能创建多个本地 session 绑定同一个 peer sid。
+
+建议：
+
+- 在同一 tunnel 内新增按 `peer_sid` 查重；
+- 重复时按 duplicate 处理或返回 CDN；
+- 记录 peer 地址、tid、peer_sid、已有 local sid。
+
+它可以减少重复 PPP 会话引发的认证冲突、IP 分配冲突、shaper 重复操作和 `single-session=replace` 连锁。
+
+#### 9.14.5 L2TP `IP_PKTINFO` 获取失败时不能使用未初始化本地地址
+
+代码路径：`accel-pppd/ctrl/l2tp/packet.c`：`l2tp_recv()`；`accel-pppd/ctrl/l2tp/l2tp.c`：UDP server read/SCCRQ 处理路径。
+
+`l2tp_recv()` 通过 `recvmsg(..., MSG_PEEK)` 获取 `IP_PKTINFO`，但应确保 `pkt_info` 初始化并确认确实收到 `IP_PKTINFO`。多地址公网、VRF 或策略路由场景下，本地地址错误会导致 per-tunnel socket 绑定/回包异常。
+
+建议：
+
+- 初始化 `pkt_info`；
+- 没拿到 `IP_PKTINFO` 时明确 fallback 到监听地址或拒绝并打日志；
+- 增加计数 `pktinfo_missing`。
+
+#### 9.14.6 L2TP/PPP 报文解析需要补齐 OOM 和长度防御
+
+代码路径：
+
+- `accel-pppd/ctrl/l2tp/packet.c`：`l2tp_recv()` 中 `attr = mempool_alloc(attr_pool)` 后直接 `memset()`；
+- `accel-pppd/ppp/ppp_lcp.c`：`lcp_recv()` 对 `hdr->len` 和实际 `buf_size` 的统一边界检查不足。
+
+建议：
+
+- 所有 `mempool_alloc()` 后先判空；
+- LCP 入口统一检查 `ntohs(hdr->len) <= ppp->buf_size - 2`，再进入各 code 分支；
+- 畸形包只丢弃当前报文，不影响进程和其它 session。
+
+这类修复对本次事故未必是直接原因，但能提升公网暴露服务面对异常包/扫描包的抗压能力。
+
+#### 9.14.7 `single-session=replace` 不宜在全局 session 锁内做跨 context 终止
+
+代码路径：`accel-pppd/session.c`：`ap_session_set_username()`。
+
+当前持有 `ses_lock` 写锁遍历 session 时，会调用 `ap_session_ifdown()` 和 `triton_context_call()` 终止旧会话。重连风暴下，这会拉长全局锁临界区，并让新 session 等待旧 session finish。
+
+建议：
+
+- 锁内只收集需要替换的旧 session，并增加引用；
+- 解锁后再执行 `ap_session_ifdown()` / `triton_context_call()`；
+- 跳过已 `terminating/terminated` 的 session；
+- 增加 replace wait 超时和日志：username、old sid、new sid、old/new calling-sid、等待耗时；
+- 可配置 `replace-cooldown-ms`，限制同一 username 秒级反复替换。
+
+这是与当前线上最明确现象最相关的源码修复点。
+
+#### 9.14.8 LCP Echo timer 建议增加 per-session jitter
+
+代码路径：`accel-pppd/ppp/ppp_lcp.c`：`start_echo()`。
+
+批量重连后所有 session 的 `lcp-echo-interval` 高度同步，会造成 EchoReq、统计读取和超时判断同步尖峰。
+
+建议：
+
+- echo timer 首次启动增加 0~`lcp-echo-jitter` 随机延迟；
+- 后续周期允许轻微 jitter；
+- 新增配置：
+
+```ini
+[ppp]
+lcp-echo-jitter=10
+```
+
+副作用是检测时间不再严格整齐，但能减少同步误杀和 CPU/netlink 尖峰。
+
+#### 9.14.9 shaper `idx_map` 位操作应使用 unsigned long，避免 64 位移位 UB
+
+代码路径：`accel-pppd/shaper/shaper.c`：`alloc_idx()`、`free_idx()`。
+
+当前使用：
+
+```c
+1 << (idx % __BITS_PER_LONG)
+```
+
+`1` 是 `int`，在 64 位平台 shift >= 32 存在未定义行为或错误结果。建议改为：
+
+```c
+1UL << (idx % __BITS_PER_LONG)
+```
+
+并统一 `idx_map` 类型和 `ffs/ffsl` 使用。否则 IFB/class idx 可能重复或错误释放，批量上下线时会造成限速错绑或误删其它 session 的 TC class/filter。
+
+#### 9.14.10 shaper install 失败应 rollback，remove 失败应进入 deferred cleanup
+
+代码路径：`accel-pppd/shaper/limiter.c`：`install_limiter()`、`remove_limiter()`。
+
+当前安装下行成功、上行失败时没有统一 rollback；删除 root/ingress/ifb class 的错误也基本被忽略。
+
+建议：
+
+- `install_limiter()` 任一步失败时清理已安装部分；
+- 对 `EEXIST` 可先清理 accel-ppp 自己的 handle/class/filter 后重试；
+- `remove_limiter()` 区分 `ENOENT` 和真正错误；
+- 删除失败加入 deferred cleanup/retry 队列；
+- 记录 ifname、ifindex、idx、handle、errno、耗时。
+
+这能降低“半安装/残留 TC 状态 → 数据面黑洞 → LCP 超时 → 重连”的风险。
+
+#### 9.14.11 `pppd_compat` 外部脚本应有执行超时、队列取消和 NULL 防御
+
+代码路径：`accel-pppd/extra/pppd_compat.c`。
+
+虽然当前线上脚本很轻，但源码层面仍建议修复：
+
+- `ip-pre-up`、`ip-down`、`ip-change` 等同步等待路径增加超时配置，例如：
+
+```ini
+[pppd-compat]
+script-timeout=5
+```
+
+- fork-limit 队列中的 `pd` 增加 queued 状态或引用计数，session finished 时先从 `queue0/queue1` 取消，避免唤醒已释放对象；
+- `fill_env()` / `fill_argv()` 对 `username`、`calling_station_id`、`called_station_id` 做 NULL 防御，输出空字符串而不是依赖 libc 对 `%s(NULL)` 的行为。
+
+这些修复可避免批量上下线时外部脚本或队列生命周期问题放大为 session finishing 堆积或进程异常。
+
+#### 9.14.12 配置层应补齐有效日志和入口限速
+
+当前线上 `/var/log/accel-ppp/*.log` 为空，导致无法确认协议级终止原因。配置建议：
+
+```ini
+[modules]
+log_file
+log_syslog
+
+[log]
+log-file=/var/log/accel-ppp/accel-ppp.log
+log-fail-file=/var/log/accel-ppp/auth-fail.log
+copy=1
+level=3
+```
+
+同时建议配置/部署层：
+
+- 修正 NAT MASQUERADE `iptables -C` 与 `-A` 参数不一致；
+- 显式确认/放通 GRE `proto 47`；
+- 对 UDP/1701、TCP/1723、UDP/500/4500 加 hashlimit/recent；
+- 调高 `net.core.rmem_max/wmem_max` 后再配置 L2TP `udp-sndbuf/udp-rcvbuf`；
+- 若暂不改源码，可先把 `[l2tp] rtimeout=2`、`hello-interval=180` 作为保守配置缓解，但不要把 `[l2tp] timeout` 当 established tunnel 保活参数。
+
+
+### 9.15 新增可能根因链路
 
 除公网入口压力外，源码层面新增两个值得重点验证的放大链路。
 
@@ -1132,3 +1406,86 @@ session event 耗时：
 - shaper/RTNETLINK/TC 错误；
 - `failed to get interface statistics`；
 - 批量上下线窗口内系统 CPU、softirq、netlink 和日志 IO 峰值。
+
+### 9.16 第三轮审核汇总：哪些建议可直接做，哪些需要调整
+
+第三轮审核目标是检查第九章新增修复方向是否会引入新的协议风险、误杀风险或大规模部署副作用。结论如下。
+
+#### 9.16.1 可作为低风险补丁优先合入
+
+1. **LCP Echo `ap_session_read_stats()` 返回值检查**
+   - 必须初始化 `struct rtnl_link_stats64 stats`；
+   - 只有读取成功才使用 `rx_packets` 刷新 adaptive activity；
+   - 读取失败时退化为普通 LCP Echo。
+
+2. **triton timer 毫秒转纳秒修复**
+   - `(period % 1000) * 1000` 应改为 `(period % 1000) * 1000000`；
+   - 整数秒 timer 不受影响；
+   - 需要单独审计非整秒 timer。
+
+3. **shaper IFB idx 释放顺序调整**
+   - 先 `remove_limiter()`，再 `free_idx()`；
+   - 不要持有 `shaper_lock` 执行 netlink/TC 删除；
+   - 注意批量 finishing 时 idx 可能短暂耗尽，需要指标观察。
+
+4. **UDP socket buffer 可配置化**
+   - 适合作为缓解项；
+   - 必须 `getsockopt()` 回读实际值；
+   - 需要提示 per-tunnel buffer 的内存成本，避免大量 tunnel 时盲目设过大。
+
+#### 9.16.2 协议可靠性修复可做，但实现必须按审核约束调整
+
+1. **L2TP `EAGAIN` 修复**
+   - 方向成立，是最高优先级协议可靠性问题；
+   - 不能把 `EAGAIN` 当 fatal error；
+   - 必须引入 `OK / AGAIN / FATAL` 三态返回；
+   - `AGAIN` 时不移动 packet、不推进 `Ns`；
+   - 可通过 EPOLLOUT/write-ready 恢复发送。
+
+2. **L2TP 队列上限**
+   - 不能简单“满了就丢”；
+   - 关闭类控制消息 `CDN/StopCCN` 应高优先级保留；
+   - `HELLO` 可去重或跳过；
+   - 新建 session 请求应在高水位时 backpressure；
+   - `peer-window-cap` 默认不宜低于 `16`。
+
+3. **LCP Echo grace window**
+   - 可用于减少高负载下 fd handler 延迟造成的误杀；
+   - 宽限应小且可配置，建议与 `lcp-echo-interval` 关联；
+   - 不建议修改 triton 全局调度顺序。
+
+4. **PPTP echo / TCP keepalive**
+   - 可作为可选配置和诊断手段；
+   - 不建议无条件默认强制启用；
+   - PPTP echo 检测控制面，LCP Echo 检测数据面，二者同时启用会由更早失败的一层触发断线。
+
+#### 9.16.3 需要谨慎设计，不能作为简单小补丁处理
+
+1. **`rtnl_talk()` timeout**
+   - timeout 后内核 TC 状态不确定；
+   - 必须关闭并丢弃该 netlink socket；
+   - 需要后续状态核对或 deferred cleanup 收敛；
+   - 不能简单返回错误后继续复用 socket。
+
+2. **shaper netlink 异步化**
+   - 能降低 worker 阻塞，但会引入 session 上线与 limiter 安装之间的状态窗口；
+   - 还会影响 idx 生命周期和 remove cleanup；
+   - 建议先做耗时统计、超时保护、分批限流、失败回滚，再考虑专用 worker queue。
+
+3. **大规模 CLI/诊断指标**
+   - 指标本身必须轻量化、可限频；
+   - CLI 必须支持分页/过滤/TopN；
+   - 避免诊断命令在事故窗口成为新的控制面压力源。
+
+#### 9.16.4 对当前事故结论的影响
+
+第三轮审核没有推翻前文关于公网入口压力、重复重连、`single-session=replace`、日志缺失和配置缓解的主要结论，但进一步明确了两点：
+
+1. 第九章新增修复项多数属于“降低批量掉线放大效应”的源码加固，不应被表述为已经由现场日志证明的直接根因；
+2. 最值得优先验证和修复的源码链路是：
+   - L2TP `sendto(EAGAIN)` 被当作发送成功；
+   - shaper/netlink 同步阻塞放大 timer/fd handler 延迟；
+   - LCP Echo adaptive stats 未初始化；
+   - `single-session=replace` 在重连风暴下放大全局 session 锁和跨 context 终止成本。
+
+因此，最终修复路线建议保持“三阶段”：先合入低风险正确性补丁和观测指标，再做 L2TP 控制面可靠性修复，最后处理 shaper/netlink 异步化、session replace 锁粒度和大规模诊断 CLI 等架构项。

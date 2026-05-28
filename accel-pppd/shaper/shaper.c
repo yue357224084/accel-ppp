@@ -124,7 +124,7 @@ static int alloc_idx(int init)
 	init %= MAX_IDX;
 
 	pthread_rwlock_wrlock(&shaper_lock);
-	if (idx_map[init / __BITS_PER_LONG] & (1 << (init % __BITS_PER_LONG))) {
+	if (idx_map[init / __BITS_PER_LONG] & (1UL << (init % __BITS_PER_LONG))) {
 		i = init / __BITS_PER_LONG;
 		p = (init % __BITS_PER_LONG) + 1;
 	} else {
@@ -144,7 +144,7 @@ static int alloc_idx(int init)
 	}
 
 	if (p)
-		idx_map[i] &= ~(1 << (p - 1));
+		idx_map[i] &= ~(1UL << (p - 1));
 
 	pthread_rwlock_unlock(&shaper_lock);
 
@@ -156,7 +156,7 @@ static int alloc_idx(int init)
 
 static void free_idx(int idx)
 {
-	idx_map[idx / __BITS_PER_LONG] |= 1 << (idx % __BITS_PER_LONG);
+	idx_map[idx / __BITS_PER_LONG] |= 1UL << (idx % __BITS_PER_LONG);
 }
 
 static struct shaper_pd_t *find_pd(struct ap_session *ses, int create)
@@ -602,18 +602,21 @@ static void ev_ppp_pre_up(struct ap_session *ses)
 static void ev_ppp_finishing(struct ap_session *ses)
 {
 	struct shaper_pd_t *pd = find_pd(ses, 0);
+	int idx;
 
 	if (pd) {
+		idx = pd->idx;
+
+		if ((pd->down_speed || pd->up_speed) && idx)
+			remove_limiter(ses, idx);
+
 		pthread_rwlock_wrlock(&shaper_lock);
-		if (pd->idx)
-			free_idx(pd->idx);
+		if (idx)
+			free_idx(idx);
 		list_del(&pd->entry);
 		pthread_rwlock_unlock(&shaper_lock);
 
 		list_del(&pd->pd.entry);
-
-		if (pd->down_speed || pd->up_speed)
-			remove_limiter(ses, pd->idx);
 
 		if (__sync_sub_and_fetch(&pd->refs, 1) == 0) {
 			clear_tr_pd(pd);
