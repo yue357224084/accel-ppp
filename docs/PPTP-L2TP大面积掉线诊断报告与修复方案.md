@@ -771,6 +771,18 @@ skmem:(r4195584,rb4194304,...,d50711)
 - `accel-pppd/ctrl/l2tp/l2tp.c:4994`：在 `start_udp_server()` 中对 server socket 应用 buffer
 - `accel-pppd/ctrl/l2tp/l2tp.c:5394-5398`：在 `load_config()` 中解析 `udp-rcvbuf/udp-sndbuf`
 
+#### 9.2.2 2026-06-18 上线回归补充
+
+- 首次上线时现场曾出现：
+
+```text
+/usr/sbin/accel-pppd: symbol lookup error: /usr/lib64/accel-ppp/libl2tp.so: undefined symbol: log_info
+```
+
+- 根因不是 `udp-rcvbuf/udp-sndbuf` 配置本身，而是模块内误用了未导出的 `log_info()` 符号；
+- 本项目模块可安全使用的全局日志接口是 `log_error/log_warn/log_info1/log_info2/log_debug`，定义见 `accel-pppd/log.h`；
+- 因此 `l2tp_apply_server_sockbuf()` 中的观测日志必须使用 `log_info1()`，否则 `libl2tp.so` 在 `dlopen()` 时会直接失败，表现为 `accel-ppp.service` 反复重启且无 `1701` 监听。
+
 推荐配置：
 
 ```ini

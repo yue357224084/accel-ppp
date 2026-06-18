@@ -271,14 +271,14 @@ static void l2tp_apply_server_sockbuf(int fd)
 
 	len = sizeof(actual);
 	if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &actual, &len) == 0)
-		log_info("l2tp: server SO_RCVBUF=%d\n", actual);
+		log_info1("l2tp: server SO_RCVBUF=%d\n", actual);
 	else
 		log_warn("l2tp: server getsockopt(SO_RCVBUF) failed: %s\n",
 			 strerror(errno));
 
 	len = sizeof(actual);
 	if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &actual, &len) == 0)
-		log_info("l2tp: server SO_SNDBUF=%d\n", actual);
+		log_info1("l2tp: server SO_SNDBUF=%d\n", actual);
 	else
 		log_warn("l2tp: server getsockopt(SO_SNDBUF) failed: %s\n",
 			 strerror(errno));
