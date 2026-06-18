@@ -87,6 +87,8 @@ static int conf_timeout = 60;
 static int conf_rtimeout = DEFAULT_RTIMEOUT;
 static int conf_rtimeout_cap = DEFAULT_RTIMEOUT_CAP;
 static int conf_retransmit = DEFAULT_RETRANSMIT;
+static int conf_udp_rcvbuf;
+static int conf_udp_sndbuf;
 static int conf_hello_interval = 60;
 static int conf_dir300_quirk = 0;
 static const char *conf_host_name = "accel-ppp";
@@ -220,6 +222,67 @@ static int l2tp_retransmit_head(struct l2tp_conn_t *conn);
 static void l2tp_session_free(struct l2tp_sess_t *sess);
 static void l2tp_tunnel_free(struct l2tp_conn_t *conn);
 static void apses_stop(void *data);
+
+static int l2tp_parse_sockbuf_opt(const char *name, const char *opt)
+{
+	long val;
+	char *endptr;
+
+	if (!opt || !*opt)
+		return 0;
+
+	errno = 0;
+	val = strtol(opt, &endptr, 10);
+
+	if (errno || endptr == opt || *endptr != '\0') {
+		log_warn("l2tp: invalid %s='%s', ignoring\n", name, opt);
+		return 0;
+	}
+
+	if (val < 65536 || val > 67108864) {
+		log_warn("l2tp: %s=%ld is out of range, ignoring\n", name, val);
+		return 0;
+	}
+
+	return (int)val;
+}
+
+static void l2tp_apply_server_sockbuf(int fd)
+{
+	int val;
+	int actual;
+	socklen_t len;
+
+	if (conf_udp_rcvbuf > 0) {
+		val = conf_udp_rcvbuf;
+		if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &val, sizeof(val)) < 0) {
+			log_warn("l2tp: server setsockopt(SO_RCVBUF=%d) failed: %s\n",
+				 conf_udp_rcvbuf, strerror(errno));
+		}
+	}
+
+	if (conf_udp_sndbuf > 0) {
+		val = conf_udp_sndbuf;
+		if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &val, sizeof(val)) < 0) {
+			log_warn("l2tp: server setsockopt(SO_SNDBUF=%d) failed: %s\n",
+				 conf_udp_sndbuf, strerror(errno));
+		}
+	}
+
+	len = sizeof(actual);
+	if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &actual, &len) == 0)
+		log_info("l2tp: server SO_RCVBUF=%d\n", actual);
+	else
+		log_warn("l2tp: server getsockopt(SO_RCVBUF) failed: %s\n",
+			 strerror(errno));
+
+	len = sizeof(actual);
+	if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &actual, &len) == 0)
+		log_info("l2tp: server SO_SNDBUF=%d\n", actual);
+	else
+		log_warn("l2tp: server getsockopt(SO_SNDBUF) failed: %s\n",
+			 strerror(errno));
+}
 
 static void l2tp_stat_inc(unsigned int *stat)
 {
@@ -4928,6 +4991,8 @@ static int start_udp_server(void)
 		return -1;
 	}
 
+	l2tp_apply_server_sockbuf(udp_serv.hnd.fd);
+
 	flag = fcntl(udp_serv.hnd.fd, F_GETFD);
 	if (flag < 0) {
 		log_error("l2tp: impossible to start L2TP server:"
@@ -5325,6 +5390,12 @@ static void load_config(void)
 		conf_retransmit = atoi(opt);
 	else
 		conf_retransmit = DEFAULT_RETRANSMIT;
+
+	opt = conf_get_opt("l2tp", "udp-rcvbuf");
+	conf_udp_rcvbuf = l2tp_parse_sockbuf_opt("udp-rcvbuf", opt);
+
+	opt = conf_get_opt("l2tp", "udp-sndbuf");
+	conf_udp_sndbuf = l2tp_parse_sockbuf_opt("udp-sndbuf", opt);
 
 	opt = conf_get_opt("l2tp", "recv-window");
 	if (opt && atoi(opt) > 0 && atoi(opt) <= RECV_WINDOW_SIZE_MAX)

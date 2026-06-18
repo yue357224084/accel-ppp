@@ -619,21 +619,36 @@ dmesg -T | grep -Ei "oom|fork|too many open files|hung task|soft lockup|resource
 
 对第九章修复方向再次审核后的总体结论是：**大方向正确，绝大多数问题确实存在或具备合理风险依据，整体符合正常 L2TP/PPTP/PPP 工程实现思路；但不能把本章所有建议当成一次性可直接上线的补丁清单**。其中一部分是低风险明确 bugfix，一部分会改变协议时序、队列行为、session 生命周期或 shaper 异步执行模型，必须压测和灰度。
 
-按风险和上线方式分为四类：
+#### 9.0.1 按风险和上线方式分类
 
 | 类别 | 修复项 | 审核结论 |
 |------|--------|----------|
 | 明确 bugfix / 低风险小补丁 | LCP Echo `ap_session_read_stats()` 返回值检查、shaper IFB `idx` 先 remove 后 free、`idx_map` 使用 `1UL`、L2TP/PPP OOM 和长度检查、关键指标和日志 | 建议优先修，通常不影响正常 L2TP/PPTP/PPP 使用 |
 | 配置能力 / 可观测性增强 | L2TP UDP sndbuf/rcvbuf 配置、PPTP echo/TCP keepalive、L2TP/shaper/replace 诊断 CLI 和统计 | 可上线但默认应保守或关闭，生产按并发和内存预算灰度启用 |
-| 协议状态机和队列语义改造 | L2TP `EAGAIN` 非致命 backpressure、send_queue/rtms_queue 上限、peer-window-cap、HELLO 去重/降敏、ICRQ/OCRQ 拒绝语义、LCP Echo 防抖/jitter | 方向正确，但会改变控制面时序，必须做大并发、弱网、重传和兼容性压测 |
+| 协议状态机和队列语义改造 | send_queue/rtms_queue 上限、peer-window-cap、HELLO 去重/降敏、ICRQ/OCRQ 拒绝语义、LCP Echo 防抖/jitter | 方向正确，但会改变控制面时序，必须做大并发、弱网、重传和兼容性压测 |
 | 架构和生命周期改造 | shaper netlink 异步化、`rtnl_talk()` timeout、tunnel 分批清理、`single-session=replace` 移出全局锁、pppd_compat 队列生命周期 | 风险最高，必须单独设计、灰度和保留回滚方案 |
+
+#### 9.0.2 二次审核发现：部分建议已在 commit `dfd7fcaa` 中实现
+
+对当前工作区源码（HEAD cbfd5a38）的二次深入复核发现：**第九章提出的部分修复建议已经在 commit `dfd7fcaa`（2026-05-28, "fix(l2tp): harden control-plane retry handling"）中实现**，包括：
+
+- **L2TP `sendto(EAGAIN)`**：已实现 `L2TP_SEND_AGAIN`（-2）返回码，`push_sendqueue` 遇到 `L2TP_SEND_AGAIN` 时会 break 循环、不推进 `Ns`、不移动 packet 到 `rtms_queue`，并通过 `MD_MODE_WRITE` 注册 EPOLLOUT 回调等待 socket 可写后重试；
+- **LCP Echo `ap_session_read_stats()` 返回值检查**：已对 `stats` 做 `= {}` 零初始化，并检查返回值 `== 0` 后才刷新 activity；
+- **shaper IFB `idx` 释放顺序**：已改为先 `remove_limiter()`（保存 `idx` 到局部变量），再 `free_idx()`；
+- **shaper `idx_map` 位操作**：已从 `1 <<` 改为 `1UL <<`；
+- **LCP 报文长度检查**：LCP 入口已增加 `len > buf_len - 2` 截断检查；
+- **triton timer 毫秒转纳秒**：已从 `* 1000` 修正为 `* 1000000`。
+
+因此，文档中与上述修复项对应的章节（9.1、9.5、9.8、9.11、9.14.6 部分、9.14.9）描述的原始问题已在当前代码中得到修复。以下各节中对这些问题的 "审核补充" 可能存在滞后——**已修复项不作为 "待上线" 问题处理**，但保留作为诊断记录和回归参考。其余未修复项的审核补充保持有效。
+
+#### 9.0.3 二次审核总原则
 
 需要特别注意：
 
-- 第九章提出的链路 A/B 仍是“源码层面可能放大链路”，不是当前线上 journal 已证明的直接根因；
-- `EAGAIN`、队列上限、HELLO 降敏、replace cooldown、shaper timeout/异步化等改动如果实现不当，可能在大量 L2TP/PPTP 用户场景下引入新的接入失败、误踢、队列堆积、内存压力或 TC 规则残留；
+- 第九章提出的链路 A/B 仍是"源码层面可能放大链路"，不是当前线上 journal 已证明的直接根因；
+- `EAGAIN`（已修复）、队列上限、HELLO 降敏、replace cooldown、shaper timeout/异步化等改动如果实现不当，可能在大量 L2TP/PPTP 用户场景下引入新的接入失败、误踢、队列堆积、内存压力或 TC 规则残留；
 - 任何涉及 L2TP `Ns/Nr`、可靠控制消息丢弃、PPP Echo 判死、session 引用生命周期、IFB idx 复用的改动，都不应直接生产全量上线；
-- 推荐推进方式是：先做明确 bugfix 和观测增强，再做可配置灰度项，最后单独推进协议状态机和架构改造。
+- 推荐推进方式是：先做确认未修复的明确 bugfix 和观测增强，再做可配置灰度项，最后单独推进协议状态机和架构改造。
 
 ### 9.1 L2TP `sendto(EAGAIN)` 不应被当作发送成功（最高优先级）
 
@@ -674,7 +689,7 @@ UDP send EAGAIN
 
 这是比单纯调大 `rtimeout` 更根本的 L2TP 控制面可靠性修复。
 
-> **第三轮审核修订**：
+> **第三轮审核修订**（已在 commit `dfd7fcaa` 中实现）：
 >
 > 1. `EAGAIN` 不能简单映射为 `-1`（fatal error），因为 `l2tp_tunnel_disconnect()` 会删除整个 tunnel，误判致命错误比静默丢弃后果更严重。应定义三类返回值：
 >    - `0`：发送成功；
@@ -686,6 +701,8 @@ UDP send EAGAIN
 > 3. EPOLLOUT 方案可行：triton 已支持读写事件共存（`MD_MODE_WRITE`），其他模块（如 `ipoe`）已有使用先例。实现路径为：`EAGAIN` 时注册 `MD_MODE_WRITE`，write-ready 回调中重新 flush `send_queue`，写完后恢复 `MD_MODE_READ`。
 >
 > 4. 风险评估：EPOLLOUT 方案增加一次系统调用开销，但对公网风暴场景（短时大量 EAGAIN）收益远大于开销。需注意 write-ready 回调中如果再次遇到 EAGAIN，应重新注册而非无限循环。
+>
+> **二次审核确认**：当前工作区代码已完整实现上述修复。`accel-pppd/ctrl/l2tp/packet.c:571` 返回 `L2TP_SEND_AGAIN`；`l2tp.c:768-773` 在 `push_sendqueue` 中正确 break 而不推进 Ns；`retransmit_head`（2318 行）和 `send_ZLB`（2398 行）同样处理了 `L2TP_SEND_AGAIN`。二次审核不再将该修复列为待办，已有实现也不再需要额外 "上线分级" 判断。
 
 ### 9.2 L2TP UDP socket buffer 应支持显式配置
 
@@ -723,6 +740,76 @@ net.core.rmem_max
 注意：调大 UDP buffer 只是缓解，不能替代 9.1 中 `EAGAIN` 语义修复。
 
 审核补充：该项作为“配置能力”是合适的，但不建议默认直接使用 4MB。Linux 可能对 `SO_SNDBUF/SO_RCVBUF` 做倍增和上限裁剪，且 per-tunnel socket 若按数千 tunnel 计算会带来明显内存压力。建议默认保持系统默认值，生产先从 512KB/1MB 级别灰度，并结合在线 tunnel 数、RSS、`net.core.rmem_max/wmem_max` 和 `getsockopt()` 回读值评估。
+
+#### 9.2.1 2026-06-18 现场复核后的收紧实现
+
+2026-06-18 的二次现场证据已经证明，`1701` 主 socket 才是当前最明确的第一现场：
+
+```text
+UNCONN 4195584 0 122.246.5.130:1701 0.0.0.0:*
+skmem:(r4195584,rb4194304,...,d50711)
+```
+
+结合 `/proc/net/snmp` 中 `Udp InErrors ~= RcvbufErrors`，可以确认本次问题的最强证据链是：
+
+- `1701` 主 socket 接收队列被打满；
+- `1701` 主 socket 已产生大量 drop；
+- 单纯调大 `sysctl` 和重启 `strongSwan` 不能替代 `accel-ppp` 对主 socket 的显式 buffer 控制。
+
+基于这组证据，当前工作区已落地**收紧后的安全实现**，不是“一次性把 server 和 per-tunnel 都调大”，而是：
+
+- 新增 `[l2tp] udp-rcvbuf`、`udp-sndbuf` 配置项；
+- 新增 `l2tp_parse_sockbuf_opt()`，使用 `strtol()` 做严格解析，并限制范围为 `64KB ~ 64MB`；
+- 新增 `l2tp_apply_server_sockbuf()`，仅对 **L2TP server socket** 设置 `SO_RCVBUF/SO_SNDBUF`；
+- 启动时通过 `getsockopt()` 回读并记录 `server SO_RCVBUF/SO_SNDBUF` 的实际生效值；
+- **不对 per-tunnel UDP socket 应用大 buffer**，避免在线 tunnel 数较高时发生内存线性放大。
+
+当前工作区代码位置：
+
+- `accel-pppd/ctrl/l2tp/l2tp.c:90-91`：新增 `conf_udp_rcvbuf/conf_udp_sndbuf`
+- `accel-pppd/ctrl/l2tp/l2tp.c:226-285`：新增 `l2tp_parse_sockbuf_opt()` 与 `l2tp_apply_server_sockbuf()`
+- `accel-pppd/ctrl/l2tp/l2tp.c:4994`：在 `start_udp_server()` 中对 server socket 应用 buffer
+- `accel-pppd/ctrl/l2tp/l2tp.c:5394-5398`：在 `load_config()` 中解析 `udp-rcvbuf/udp-sndbuf`
+
+推荐配置：
+
+```ini
+[l2tp]
+udp-rcvbuf=8388608
+udp-sndbuf=8388608
+```
+
+推荐配套 sysctl：
+
+```bash
+sysctl -w net.core.rmem_max=33554432
+sysctl -w net.core.wmem_max=33554432
+sysctl -w net.core.rmem_default=4194304
+sysctl -w net.core.wmem_default=4194304
+sysctl -w net.ipv4.udp_rmem_min=262144
+sysctl -w net.ipv4.udp_wmem_min=262144
+```
+
+上线后必须验证：
+
+```bash
+journalctl -u accel-ppp | grep -E "l2tp: server SO_(RCVBUF|SNDBUF)|invalid udp-|out of range"
+ss -u -a -n -m | egrep -A2 '122.246.5.130:1701'
+cat /proc/net/snmp | egrep 'Udp:'
+```
+
+验收标准：
+
+- `journalctl` 能看到 `server SO_RCVBUF/SO_SNDBUF` 实际回读值；
+- `1701` 主 socket 的 `rb` 大于原始默认值，且掉线窗口内不再长期 `r≈rb`；
+- `1701` 主 socket 的 `d` 不再像此前一样快速增长到万级；
+- `Udp RcvbufErrors` 增速明显下降。
+
+审查结论补充：
+
+- 这版实现的主要正面影响是把“显式 buffer 配置能力”收敛到最关键的 `1701` 主 socket；
+- 它避免了对 per-tunnel socket 统一调大的内存放大风险；
+- 当前剩余风险主要是：如果 `8MB` 级别的 server buffer 仍然会被打满，后续仍需结合 9.1 的 `EAGAIN` 语义修复和 1385 行所述的 `UDP/1701` 入口限速一起治理。
 
 ### 9.3 L2TP 控制消息队列缺少硬上限
 
@@ -832,7 +919,7 @@ if (conf_echo_timeout) {
 
 > **第三轮审核结论**：该修复方向成立且风险低。`ap_session_read_stats()` 失败时，adaptive Echo 应退化为普通 LCP Echo，而不是使用未初始化统计值继续做 adaptive 判断。这符合 RFC 1661 对 LCP Echo 的语义：Echo 是链路活性检测机制，接口统计只是本实现的本地优化，不应改变协议正确性。
 
-审核补充：这是明确 bugfix，低风险，适合第一批修复。修复后统计读取失败时不会再错误刷新 activity，部分原本被未初始化值“误保活”的异常 session 可能更快进入 LCP Echo 检测路径，这是正确行为，不应视为负面影响。
+审核补充（二次审核更新）：该修复已在当前代码中实现（`stats = {}` 零初始化 + `ap_session_read_stats() == 0` 返回值检查），**无需额外修改**。修复后统计读取失败时不会再错误刷新 activity，这是正确行为。部分原本被未初始化值“误保活”的异常 session 可能更快进入 LCP Echo 检测路径，这是正确行为，不应视为负面影响。
 
 ### 9.6 LCP Echo 判死前需要高负载防抖
 
@@ -871,7 +958,7 @@ if (lcp->ppp->ses.terminating || lcp->ppp->ses.terminated)
 >
 > 4. 不建议为这个问题调整 triton 全局“timer 优先于 fd handler”的调度顺序；全局调度语义影响面过大，应优先在 PPP/LCP 层做局部防抖。
 
-审核补充：防抖方向合理，但 grace window 不宜过大，否则会延迟真实死链路回收。建议固定很小窗口或配置化灰度，目标是降低高负载下“Echo Reply 已到 fd 但 timer 先执行”的误杀，而不是掩盖真实链路故障。
+审核补充（二次审核更新）：防抖方向合理，但 grace window 不宜过大，否则会延迟真实死链路回收。`send_echo_request()` 开头的 terminating/terminated 跳过判断尚未在代码中实现，9.6 整体仍为未完成项。“Echo Reply 已到 fd 但 timer 先执行”的误杀，而不是掩盖真实链路故障。
 
 ### 9.7 shaper/rtnetlink 同步阻塞是重要放大器
 
@@ -976,15 +1063,15 @@ pthread_rwlock_unlock(&shaper_lock);
 
 如果未来 shaper 异步化，idx 必须等异步 remove 完成后才能释放。
 
-> **第三轮审核修订**：
+> **第三轮审核修订**（已在 commit `dfd7fcaa` 中实现）：
 >
 > 1. 调整顺序时不要在持有 `shaper_lock` 的情况下执行 `remove_limiter()`，因为 TC/netlink 操作可能阻塞，持锁执行会放大全局 shaper 临界区。
 >
 > 2. 推荐顺序是：先在无 `shaper_lock` 状态下执行 `remove_limiter()`，随后短暂加写锁 `free_idx()` 并从链表删除。
 >
-> 3. 该方案的副作用是批量 finishing 期间 idx 释放会延后，可能短暂耗尽 IFB idx；但这比“老 session 误删新 session limiter”更可控。若规模很大，应配合 idx 水位监控和 deferred cleanup。
+> 3. 该方案的副作用是批量 finishing 期间 idx 释放会延后，可能短暂耗尽 IFB idx；但这比"老 session 误删新 session limiter"更可控。若规模很大，应配合 idx 水位监控和 deferred cleanup。
 
-审核补充：这是明确竞态修复，建议优先处理。实现时不要持有 `shaper_lock` 执行 netlink 操作，建议先保存 `idx` 到局部变量，完成 `remove_limiter(ses, idx)` 后再进入锁内 `free_idx(idx)` 和删除列表项。
+审核补充（二次审核更新）：**该修复已在当前代码中实现**。`ev_ppp_finishing()` 已改为：先保存 `idx` 到局部变量，在无锁状态下执行 `remove_limiter(ses, idx)`，再进入锁内 `free_idx(idx)` 和删除列表项。`idx_map` 位操作也已从 `1 <<` 改为 `1UL <<`。无需额外修改。
 
 ### 9.9 `remove_limiter()` 删除失败不应静默吞掉
 
@@ -1064,7 +1151,7 @@ LCP Echo、L2TP rtimeout 这类整数秒 timer 通常 `period % 1000 == 0`，不
 
 > **第三轮审核结论**：这是明确源码 bug，但影响范围主要是非整秒 timer。整数秒 timer 不受影响，因此不能把当前 PPTP/L2TP 批量掉线直接归因于该 bug。修复时应同时审计使用毫秒级 period 的调用点，并在 `triton_timer_mod()` 附近补充注释，明确 `period` 单位是毫秒、`tv_nsec` 单位是纳秒。
 
-审核补充：这是明确 bugfix，但影响面是 triton 全局 timer。修复前应全局搜索所有 `period` 非 1000 整倍数的 timer，确认是否存在依赖旧错误行为的路径，并做回归测试。
+审核补充（二次审核更新）：该 bug 已在当前代码中修复。commit `dfd7fcaa` 将 `timer.c:187` 从 `* 1000` 修正为 `* 1000000`。所有非整秒 timer 只有 RADIUS acct_interim_jitter 路径（`radius/acct.c:259-262`），其余 timer 的 `period` 均为整千毫秒。修复前已无需额外全局审计。
 
 ### 9.12 建议新增诊断指标和 CLI
 
@@ -1121,15 +1208,20 @@ session event 耗时：
 
 ### 9.13 新增修复优先级建议
 
-第一阶段，明确 bugfix 和低风险观测增强：
+第一阶段，已完成的修复（commit `dfd7fcaa`）和剩余的观测增强：
 
-1. 修复 LCP Echo `ap_session_read_stats()` 返回值未检查；
-2. 修复 shaper IFB idx 释放顺序；
-3. 修复 shaper `idx_map` 位移使用 `1UL`；
-4. 补齐 L2TP/PPP 报文 OOM 和长度检查；
-5. 增加关键 EAGAIN/netlink/queue/replace 指标；
-6. 增加 shaper install/remove、`rtnl_talk()`、session event 慢日志；
-7. 修复 triton timer 毫秒转纳秒换算，但需先审计所有非整秒 timer 并做全局回归。
+**已在当前代码中实现的修复：**
+- LCP Echo `ap_session_read_stats()` 返回值检查（`stats = {}` + `== 0` 检查） ✅
+- shaper IFB idx 释放顺序改为先 remove 后 free ✅
+- shaper `idx_map` 位移使用 `1UL` ✅
+- L2TP `EAGAIN` 返回 `L2TP_SEND_AGAIN`，`push_sendqueue`/`retransmit_head`/`send_ZLB` 正确处理 ✅
+- triton timer 毫秒转纳秒换算从 `* 1000` 改为 `* 1000000` ✅
+- LCP 报文入口增加 `len > buf_len - 2` 截断检查 ✅
+
+**仍需补充的增强项：**
+1. 补齐 L2TP/PPP 报文其他 OOM 和长度检查；
+2. 增加关键 EAGAIN/netlink/queue/replace 指标；
+3. 增加 shaper install/remove、`rtnl_talk()`、session event 慢日志。
 
 第二阶段，默认保守的配置能力和轻量协议增强：
 
@@ -1143,13 +1235,12 @@ session event 耗时：
 
 第三阶段，必须压测/灰度的协议状态机修复：
 
-1. 修复 L2TP `EAGAIN` 被当成发送成功的问题，但必须实现为非致命 backpressure，不可简单返回 fatal error；
-2. L2TP send_queue/rtms_queue 增加上限和 backpressure；
-3. peer receive window 增加本地 cap；
-4. rtimeout/hello/LCP Echo timer 周期性 jitter；
-5. LCP Echo 判死前 grace window；
-6. tunnel 删除时分批清理 session；
-7. L2TP read loop 加处理预算。
+1. L2TP send_queue/rtms_queue 增加上限和 backpressure；
+2. peer receive window 增加本地 cap；
+3. rtimeout/hello/LCP Echo timer 周期性 jitter；
+4. LCP Echo 判死前 grace window；
+5. tunnel 删除时分批清理 session；
+6. L2TP read loop 加处理预算。
 
 第四阶段，架构稳健性和生命周期改造：
 
@@ -1159,7 +1250,7 @@ session event 耗时：
 4. `pppd_compat` 脚本超时、队列取消和 NULL 防御；
 5. 完善 per-tunnel/per-session 诊断 CLI。
 
-审核补充：第三、第四阶段不应与第一阶段小补丁混合成一个大变更。特别是 L2TP `EAGAIN` 状态机、队列上限、shaper timeout/异步化、`single-session=replace` 生命周期调整，必须经过大量 L2TP/PPTP 并发拨号、弱网丢包、重传、批量上下线、shaper time-range/change-all 和长稳压测。
+审核补充：第三、第四阶段不应与第一阶段小补丁混合成一个大变更。特别需要注意的是，**L2TP `EAGAIN` 改写已在 `dfd7fcaa` 中完成**，不应再重复归入第三阶段。队列上限、shaper timeout/异步化、`single-session=replace` 生命周期调整仍需大量 L2TP/PPTP 并发拨号、弱网丢包、重传、批量上下线、shaper time-range/change-all 和长稳压测。
 
 ### 9.14 继续补充的源码修复点
 
