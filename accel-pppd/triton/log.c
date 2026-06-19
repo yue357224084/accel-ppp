@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <sys/time.h>
+#include <syslog.h>
+#include <time.h>
 
 #include "triton_p.h"
 
@@ -75,3 +77,32 @@ void triton_log_debug(const char *fmt,...)
 	va_end(ap);
 }
 
+void triton_fatal_log(const char *file, int line, const char *fmt, ...)
+{
+	struct timeval tv;
+	struct tm tm;
+	char date[64];
+	char msg[1024];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+
+	gettimeofday(&tv, NULL);
+	localtime_r(&tv.tv_sec, &tm);
+	strftime(date, sizeof(date), "%F %H:%M:%S", &tm);
+
+	pthread_mutex_lock(&lock);
+	if (f_error) {
+		fprintf(f_error, "[%s.%i]fatal:%s:%i: %s\n",
+			date, (int)tv.tv_usec / 1000, file, line, msg);
+		fflush(f_error);
+	}
+	fprintf(stderr, "[%s.%i]fatal:%s:%i: %s\n",
+		date, (int)tv.tv_usec / 1000, file, line, msg);
+	fflush(stderr);
+	pthread_mutex_unlock(&lock);
+
+	syslog(LOG_CRIT, "accel-ppp fatal:%s:%i: %s", file, line, msg);
+}

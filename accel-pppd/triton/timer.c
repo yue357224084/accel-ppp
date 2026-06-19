@@ -54,8 +54,10 @@ int timer_init(void)
 
 void timer_run(void)
 {
-	if (pthread_create(&timer_thr, NULL, timer_thread, NULL)) {
-		triton_log_error("timer:pthread_create: %s",strerror(errno));
+	int err = pthread_create(&timer_thr, NULL, timer_thread, NULL);
+
+	if (err) {
+		triton_fatal_log(__FILE__, __LINE__, "timer:pthread_create: %s", strerror(err));
 		_exit(-1);
 	}
 }
@@ -82,7 +84,7 @@ void *timer_thread(void *arg)
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			triton_log_error("timer:epoll_wait: %s", strerror(errno));
+			triton_fatal_log(__FILE__, __LINE__, "timer:epoll_wait: %s", strerror(errno));
 			_exit(-1);
 		}
 

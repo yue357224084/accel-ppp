@@ -116,6 +116,7 @@ int conf_load(const char *fname);
 int conf_reload(const char *fname);
 void triton_log_error(const char *fmt, ...) __attribute__((format(gnu_printf, 1, 2)));
 void triton_log_debug(const char *fmt, ...) __attribute__((format(gnu_printf, 1, 2)));
+void triton_fatal_log(const char *file, int line, const char *fmt, ...) __attribute__((format(gnu_printf, 3, 4)));
 int load_modules(const char *name);
 void triton_context_release(struct _triton_context_t *ctx);
 

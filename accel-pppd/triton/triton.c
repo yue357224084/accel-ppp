@@ -890,7 +890,7 @@ void __export triton_run()
 	for(i = 0; i < thread_count; i++) {
 		t = create_thread();
 		if (!t) {
-			triton_log_error("triton_run:create_thread: %s", strerror(errno));
+			triton_fatal_log(__FILE__, __LINE__, "triton_run:create_thread: out of memory");
 			_exit(-1);
 		}
 

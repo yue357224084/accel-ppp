@@ -1592,3 +1592,37 @@ level=3
    - `single-session=replace` 在重连风暴下放大全局 session 锁和跨 context 终止成本。
 
 因此，最终修复路线建议保持“三阶段”：先合入低风险正确性补丁和观测指标，再做 L2TP 控制面可靠性修复，最后处理 shaper/netlink 异步化、session replace 锁粒度和大规模诊断 CLI 等架构项。
+
+### 9.17 `status=255/EXCEPTION` 与 `core.log` 为空的诊断补丁
+
+2026-06-18 22:19 左右现场出现：
+
+```text
+accel-ppp.service: Main process exited, code=exited, status=255/EXCEPTION
+```
+
+`status=255` 与源码中的 `_exit(-1)` 高度吻合。当前运行期最值得关注的 `_exit(-1)` 路径集中在 triton 核心线程：
+
+- `triton/md.c`：`md_run()` 创建线程失败、`md_thread()` 中 `epoll_wait()` 非 `EINTR` 失败；
+- `triton/timer.c`：`timer_run()` 创建线程失败、`timer_thread()` 中 `epoll_wait()` 非 `EINTR` 失败；
+- `triton/triton.c`：`triton_run()` 创建 worker 失败。
+
+现场将 `[core] log-error` 从 `/dev/null` 改成 `/var/log/accel-ppp/core.log` 后，异常重启仍未产生内容，说明不能继续只依赖 `triton_log_error()`。原因是 `triton_log_error()` 在 `f_error` 未打开时直接返回；如果异常未命中这些路径、配置未被当前进程实际读取、文件打开失败、或退出发生在其他 `_exit()/abort()/signal` 路径，`core.log` 都可能为空。
+
+为提高下一次事故的证据质量，新增 `triton_fatal_log(file, line, fmt, ...)`：
+
+- 优先写入已打开的 `[core] log-error` 文件并 `fflush()`；
+- 同步写入 `stderr`；
+- 同步写入 `syslog(LOG_CRIT)`，让 `journalctl -u accel-ppp` 也能看到 fatal 退出点；
+- 在上述 5 个 `_exit(-1)` 前调用，不改变原有退出语义。
+
+上线后验证命令：
+
+```bash
+grep -n '^log-error=' /etc/accel-ppp.conf
+systemctl restart accel-ppp.service
+journalctl -u accel-ppp -n 100 --no-pager | grep -E 'accel-ppp fatal|fatal:'
+tail -n 50 /var/log/accel-ppp/core.log
+```
+
+如果下一次仍只有 `status=255/EXCEPTION`，但 journal 和 `core.log` 均无 `fatal:`，则基本可以排除这 5 个 `_exit(-1)` 分支，后续应继续追查其他 `_exit(EXIT_FAILURE)`、`abort()`、SIGSEGV/SIGBUS/SIGABRT 或外部 kill/restart 路径。

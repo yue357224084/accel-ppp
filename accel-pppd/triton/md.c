@@ -45,8 +45,10 @@ int md_init(void)
 }
 void md_run(void)
 {
-	if (pthread_create(&md_thr, NULL, md_thread, NULL)) {
-		triton_log_error("md:pthread_create: %s", strerror(errno));
+	int err = pthread_create(&md_thr, NULL, md_thread, NULL);
+
+	if (err) {
+		triton_fatal_log(__FILE__, __LINE__, "md:pthread_create: %s", strerror(err));
 		_exit(-1);
 	}
 }
@@ -73,7 +75,7 @@ static void *md_thread(void *arg)
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			triton_log_error("md:epoll_wait: %s", strerror(errno));
+			triton_fatal_log(__FILE__, __LINE__, "md:epoll_wait: %s", strerror(errno));
 			_exit(-1);
 		}
 
