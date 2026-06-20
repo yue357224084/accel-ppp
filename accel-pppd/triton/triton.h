@@ -93,6 +93,7 @@ void triton_md_unregister_handler(struct triton_md_handler_t *h, int close);
 int triton_md_enable_handler(struct triton_md_handler_t *h, int mode);
 int triton_md_disable_handler(struct triton_md_handler_t *h,int mode);
 void triton_md_set_trig(struct triton_md_handler_t *h, int mode);
+void triton_guard_internal_fd(int fd, const char *where);
 
 int triton_timer_add(struct triton_context_t *ctx, struct triton_timer_t*,int abs_time);
 int triton_timer_mod(struct triton_timer_t *,int abs_time);

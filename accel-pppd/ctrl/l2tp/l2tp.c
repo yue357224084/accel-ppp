@@ -79,6 +79,16 @@
 int conf_verbose = 0;
 int conf_hide_avps = 0;
 int conf_avp_permissive = 0;
+
+static void l2tp_close_md_fd(int fd, const char *where)
+{
+	if (fd < 0)
+		return;
+
+	triton_guard_internal_fd(fd, where);
+	close(fd);
+}
+
 static uint16_t conf_recv_window = DEFAULT_RECV_WINDOW;
 static int conf_ppp_max_mtu = DEFAULT_PPP_MAX_MTU;
 static int conf_port = L2TP_PORT;
@@ -1203,8 +1213,7 @@ static void __tunnel_destroy(struct l2tp_conn_t *conn)
 {
 	pthread_mutex_destroy(&conn->ctx_lock);
 
-	if (conn->hnd.fd >= 0)
-		close(conn->hnd.fd);
+	l2tp_close_md_fd(conn->hnd.fd, "l2tp:tunnel-destroy");
 	if (conn->challenge)
 		_free(conn->challenge);
 	if (conn->secret)
@@ -1992,7 +2001,7 @@ static struct l2tp_conn_t *l2tp_tunnel_alloc(const struct sockaddr_in *peer,
 err_conn_fd_queue:
 	_free(conn->recv_queue);
 err_conn_fd:
-	close(conn->hnd.fd);
+	l2tp_close_md_fd(conn->hnd.fd, "l2tp:new-tunnel-error");
 err_conn:
 	mempool_free(conn);
 err:
@@ -5091,7 +5100,7 @@ err_hnd:
 	return -1;
 
 err_fd:
-	close(udp_serv.hnd.fd);
+	l2tp_close_md_fd(udp_serv.hnd.fd, "l2tp:server-start-error");
 	udp_serv.hnd.fd = -1;
 
 	return -1;

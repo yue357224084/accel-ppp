@@ -3,14 +3,36 @@
 #include <sys/time.h>
 #include <syslog.h>
 #include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "triton_p.h"
 
 #include "memdebug.h"
 
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+
 static FILE *f_error;
 static FILE *f_debug;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void write_fatal_direct(const char *path, const char *date, int msec,
+	const char *file, int line, const char *msg)
+{
+	int fd;
+
+	if (!path)
+		return;
+
+	fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return;
+
+	dprintf(fd, "[%s.%i]fatal:%s:%i: %s\n", date, msec, file, line, msg);
+	close(fd);
+}
 
 int log_init(void)
 {
@@ -83,6 +105,8 @@ void triton_fatal_log(const char *file, int line, const char *fmt, ...)
 	struct tm tm;
 	char date[64];
 	char msg[1024];
+	char *log_error = conf_get_opt("core","log-error");
+	int msec;
 	va_list ap;
 
 	va_start(ap, fmt);
@@ -92,17 +116,21 @@ void triton_fatal_log(const char *file, int line, const char *fmt, ...)
 	gettimeofday(&tv, NULL);
 	localtime_r(&tv.tv_sec, &tm);
 	strftime(date, sizeof(date), "%F %H:%M:%S", &tm);
+	msec = (int)tv.tv_usec / 1000;
 
 	pthread_mutex_lock(&lock);
 	if (f_error) {
 		fprintf(f_error, "[%s.%i]fatal:%s:%i: %s\n",
-			date, (int)tv.tv_usec / 1000, file, line, msg);
+			date, msec, file, line, msg);
 		fflush(f_error);
 	}
 	fprintf(stderr, "[%s.%i]fatal:%s:%i: %s\n",
-		date, (int)tv.tv_usec / 1000, file, line, msg);
+		date, msec, file, line, msg);
 	fflush(stderr);
 	pthread_mutex_unlock(&lock);
+
+	write_fatal_direct(log_error, date, msec, file, line, msg);
+	write_fatal_direct("/var/log/accel-ppp/fatal.log", date, msec, file, line, msg);
 
 	syslog(LOG_CRIT, "accel-ppp fatal:%s:%i: %s", file, line, msg);
 }

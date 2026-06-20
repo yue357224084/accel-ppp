@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/time.h>
+#include <sys/epoll.h>
 #include <signal.h>
 #include <string.h>
 #include <errno.h>
@@ -11,7 +12,7 @@
 
 extern int max_events;
 
-static int epoll_fd;
+static int epoll_fd = -1;
 static struct epoll_event *epoll_events;
 
 static pthread_t md_thr;
@@ -23,19 +24,49 @@ static pthread_mutex_t freed_list_lock = PTHREAD_MUTEX_INITIALIZER;
 static LIST_HEAD(freed_list);
 static LIST_HEAD(freed_list2);
 
-int md_init(void)
+static int create_internal_epoll_fd(void)
 {
-	epoll_fd = epoll_create(1);
-	if (epoll_fd < 0) {
+	int fd;
+	int high_fd;
+
+	fd = epoll_create(1);
+	if (fd < 0) {
 		perror("md:epoll_create");
 		return -1;
 	}
 
-	fcntl(epoll_fd, F_SETFD, O_CLOEXEC);
+	if (fcntl(fd, F_SETFD, FD_CLOEXEC))
+		triton_log_error("md: failed to set epoll fd close-on-exec: %s", strerror(errno));
+
+#ifdef F_DUPFD_CLOEXEC
+	high_fd = fcntl(fd, F_DUPFD_CLOEXEC, 1024);
+#else
+	high_fd = fcntl(fd, F_DUPFD, 1024);
+#endif
+	if (high_fd >= 0) {
+		close(fd);
+		fd = high_fd;
+		if (fcntl(fd, F_SETFD, FD_CLOEXEC))
+			triton_log_error("md: failed to set high epoll fd close-on-exec: %s", strerror(errno));
+	} else if (errno != EINVAL && errno != EMFILE) {
+		triton_log_error("md: failed to move epoll fd to high range: %s", strerror(errno));
+	}
+
+	triton_log_error("md: internal epoll fd=%d created", fd);
+	return fd;
+}
+
+int md_init(void)
+{
+	epoll_fd = create_internal_epoll_fd();
+	if (epoll_fd < 0)
+		return -1;
 
 	epoll_events = malloc(max_events * sizeof(struct epoll_event));
 	if (!epoll_events) {
 		fprintf(stderr,"md:cann't allocate memory\n");
+		close(epoll_fd);
+		epoll_fd = -1;
 		return -1;
 	}
 
@@ -59,6 +90,11 @@ void md_terminate(void)
 	pthread_join(md_thr, NULL);
 }
 
+int md_is_internal_fd(int fd)
+{
+	return fd >= 0 && fd == epoll_fd;
+}
+
 static void *md_thread(void *arg)
 {
 	int i,n,r;
@@ -75,7 +111,8 @@ static void *md_thread(void *arg)
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			triton_fatal_log(__FILE__, __LINE__, "md:epoll_wait: %s", strerror(errno));
+			triton_fatal_log(__FILE__, __LINE__, "md:epoll_wait(fd=%d): %s",
+				epoll_fd, strerror(errno));
 			_exit(-1);
 		}
 
@@ -137,6 +174,13 @@ void __export triton_md_register_handler(struct triton_context_t *ctx, struct tr
 void __export triton_md_unregister_handler(struct triton_md_handler_t *ud, int c)
 {
 	struct _triton_md_handler_t *h = (struct _triton_md_handler_t *)ud->tpd;
+
+	if (c && ud->fd == epoll_fd) {
+		triton_fatal_log(__FILE__, __LINE__,
+			"md: refusing to close internal epoll fd=%d from handler=%p",
+			ud->fd, ud);
+		_exit(-1);
+	}
 
 	triton_md_disable_handler(ud, MD_MODE_READ | MD_MODE_WRITE);
 

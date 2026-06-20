@@ -19,7 +19,7 @@
 #include "memdebug.h"
 
 extern int max_events;
-static int epoll_fd;
+static int epoll_fd = -1;
 static struct epoll_event *epoll_events;
 
 static pthread_t timer_thr;
@@ -31,19 +31,61 @@ static pthread_mutex_t freed_list_lock = PTHREAD_MUTEX_INITIALIZER;
 static LIST_HEAD(freed_list);
 static LIST_HEAD(freed_list2);
 
-int timer_init(void)
+static int create_internal_epoll_fd(void)
 {
-	epoll_fd = epoll_create(1);
-	if (epoll_fd < 0) {
+	int fd;
+	int high_fd;
+
+	fd = epoll_create(1);
+	if (fd < 0) {
 		perror("timer:epoll_create");
 		return -1;
 	}
 
-	fcntl(epoll_fd, F_SETFD, O_CLOEXEC);
+	if (fcntl(fd, F_SETFD, FD_CLOEXEC))
+		triton_log_error("timer: failed to set epoll fd close-on-exec: %s", strerror(errno));
+
+#ifdef F_DUPFD_CLOEXEC
+	high_fd = fcntl(fd, F_DUPFD_CLOEXEC, 1024);
+#else
+	high_fd = fcntl(fd, F_DUPFD, 1024);
+#endif
+	if (high_fd >= 0) {
+		close(fd);
+		fd = high_fd;
+		if (fcntl(fd, F_SETFD, FD_CLOEXEC))
+			triton_log_error("timer: failed to set high epoll fd close-on-exec: %s", strerror(errno));
+	} else if (errno != EINVAL && errno != EMFILE) {
+		triton_log_error("timer: failed to move epoll fd to high range: %s", strerror(errno));
+	}
+
+	triton_log_error("timer: internal epoll fd=%d created", fd);
+	return fd;
+}
+
+static void close_timer_fd(int fd, const char *where)
+{
+	if (fd == epoll_fd) {
+		triton_fatal_log(__FILE__, __LINE__,
+			"timer: refusing to close internal epoll fd=%d at %s",
+			fd, where);
+		_exit(-1);
+	}
+
+	close(fd);
+}
+
+int timer_init(void)
+{
+	epoll_fd = create_internal_epoll_fd();
+	if (epoll_fd < 0)
+		return -1;
 
 	epoll_events = _malloc(max_events * sizeof(struct epoll_event));
 	if (!epoll_events) {
 		fprintf(stderr,"timer: cannot allocate memory\n");
+		close(epoll_fd);
+		epoll_fd = -1;
 		return -1;
 	}
 
@@ -68,6 +110,11 @@ void timer_terminate(void)
 	pthread_join(timer_thr, NULL);
 }
 
+int timer_is_internal_fd(int fd)
+{
+	return fd >= 0 && fd == epoll_fd;
+}
+
 void *timer_thread(void *arg)
 {
 	int i,n,r;
@@ -84,7 +131,8 @@ void *timer_thread(void *arg)
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			triton_fatal_log(__FILE__, __LINE__, "timer:epoll_wait: %s", strerror(errno));
+			triton_fatal_log(__FILE__, __LINE__, "timer:epoll_wait(fd=%d): %s",
+				epoll_fd, strerror(errno));
 			_exit(-1);
 		}
 
@@ -111,7 +159,7 @@ void *timer_thread(void *arg)
 		while (!list_empty(&freed_list2)) {
 			t = list_entry(freed_list2.next, typeof(*t), entry);
 			epoll_ctl(epoll_fd,EPOLL_CTL_DEL, t->fd, &t->epoll_event);
-			close(t->fd);
+			close_timer_fd(t->fd, "free-list");
 			list_del(&t->entry);
 			triton_context_release(t->ctx);
 			mempool_free(t);
@@ -175,7 +223,7 @@ int __export triton_timer_add(struct triton_context_t *ctx, struct triton_timer_
 
 out_err:
 	ud->tpd = NULL;
-	close(t->fd);
+	close_timer_fd(t->fd, "add-error");
 	mempool_free(t);
 	return -1;
 }

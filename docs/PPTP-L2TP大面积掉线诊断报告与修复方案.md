@@ -1626,3 +1626,140 @@ tail -n 50 /var/log/accel-ppp/core.log
 ```
 
 如果下一次仍只有 `status=255/EXCEPTION`，但 journal 和 `core.log` 均无 `fatal:`，则基本可以排除这 5 个 `_exit(-1)` 分支，后续应继续追查其他 `_exit(EXIT_FAILURE)`、`abort()`、SIGSEGV/SIGBUS/SIGABRT 或外部 kill/restart 路径。
+
+### 9.18 `md:epoll_wait: Bad file descriptor` 的源码加固补丁
+
+2026-06-20 09:46:55 现场进一步抓到：
+
+```text
+accel-ppp fatal:/root/accel-ppp/accel-ppp/accel-pppd/triton/md.c:78:
+md:epoll_wait: Bad file descriptor
+```
+
+随后 systemd 记录：
+
+```text
+accel-ppp.service: Main process exited, code=exited, status=255/EXCEPTION
+accel-ppp.service: Scheduled restart job, restart counter is at 10
+```
+
+这说明本次重启不是手工 `systemctl restart`，也不是 OOM 或普通 L2TP 参数问题，而是 **triton 的 `md` 线程在 `epoll_wait(epoll_fd, ...)` 上拿到了 `EBADF`，随后执行 `_exit(-1)`**。结合源码可得到更精确的结论：
+
+- `triton/md.c` 自身没有正常关闭内部 `epoll_fd` 的路径；
+- `md` 内部 `epoll_fd` 一旦出现 `EBADF`，更可能是：
+  - 内部 `epoll_fd` 被其他代码误关；
+  - 保存该 fd 的变量被内存破坏；
+  - 或异常 restart/close 路径在未完成正确时序前关闭了关键 fd。
+
+同时，2026-06-20 现场还出现过一个容易误判的现象：
+
+- `journalctl -u accel-ppp` 能看到 fatal；
+- `/var/log/accel-ppp/core.log` 仍可能为空；
+- 但当前新进程通过 `/proc/<pid>/fd` 已确认确实打开了 `core.log`。
+
+这说明 `core.log` 为空并不能否定 fatal 已发生，更可能表示：**旧进程在 fatal 当时，长期持有的 `f_error` 文件句柄本身已异常、被误关，或已失去可靠写入能力**。
+
+针对这条新的重启链路，当前工作区补充了第二轮源码加固，重点不是“掩盖错误继续运行”，而是：
+
+1. **降低内部 epoll fd 被误关的概率**
+
+   - `triton/md.c` 和 `triton/timer.c` 的内部 `epoll_fd` 从默认低位 fd 改为：
+     - 创建后显式设置 `FD_CLOEXEC`；
+     - 再尽量通过 `F_DUPFD_CLOEXEC` / `F_DUPFD` 移动到 `>=1024` 的高位 fd 区间；
+   - 启动时记录：
+
+   ```text
+   md: internal epoll fd=...
+   timer: internal epoll fd=...
+   ```
+
+   这样可以避免 `core.log`、普通 socket、CLI fd、L2TP tunnel fd 等低位 fd 更容易与内部 epoll fd 号位重叠。
+
+2. **在 fatal 日志中明确打印实际 fd**
+
+   当前 `md_thread()` / `timer_thread()` 在 `epoll_wait()` 非 `EINTR` 失败时，日志改为：
+
+   ```text
+   md:epoll_wait(fd=XXXX): Bad file descriptor
+   timer:epoll_wait(fd=XXXX): Bad file descriptor
+   ```
+
+   便于下一次直接比对现场 `/proc/<pid>/fd`、socket 分布和日志中的内部 fd 号。
+
+3. **补齐内部 fd 误关保护**
+
+   第一轮保护只覆盖了 `triton_md_unregister_handler(..., c=1)` 里由 triton 自己代关 handler fd 的路径；二次审核后确认这还不够，因为 L2TP 的真实销毁路径里存在：
+
+   ```c
+   triton_md_unregister_handler(&conn->hnd, 0);
+   close(conn->hnd.fd);
+   ```
+
+   因此当前工作区进一步新增：
+
+   - `triton_guard_internal_fd(fd, where)` 公共保护函数；
+   - `md_is_internal_fd(fd)` / `timer_is_internal_fd(fd)` 内部判定；
+   - L2TP 里 `conn->hnd.fd`、`udp_serv.hnd.fd` 的直接 `close()` 统一先经过 guard。
+
+   如果未来再次出现“某个业务 fd 实际等于 triton 内部 epoll fd”，当前实现会：
+
+   - 先写 fatal 日志；
+   - 明确记录关闭动作发生位置，例如：
+
+   ```text
+   triton: refusing to close internal fd=1024 at l2tp:tunnel-destroy
+   ```
+
+   - 然后 `_exit(-1)`，避免在关键事件循环已损坏的情况下继续带病运行。
+
+4. **fatal 旁路落盘不再只依赖长期持有的 `FILE *`**
+
+   当前 `triton_fatal_log()` 除了继续尝试写 `[core] log-error` 和 `stderr` 外，还会额外：
+
+   - 对配置中的 `log-error` 路径执行一次性 `open(..., O_APPEND)` 追加写；
+   - 对 `/var/log/accel-ppp/fatal.log` 再追加一份兜底日志；
+   - 继续发 `syslog(LOG_CRIT)`。
+
+   这样即使 `f_error` 的底层 fd 已经异常，下一次 fatal 仍有较大概率在：
+
+   - `journalctl -u accel-ppp`
+   - `/var/log/accel-ppp/core.log`
+   - `/var/log/accel-ppp/fatal.log`
+
+   三处至少命中一处。
+
+需要明确本补丁的边界：
+
+- 它**不是**“修复 `EBADF` 后自动恢复运行”的补丁；
+- 它也**不是**已经证明根因就是某一条 L2TP `close()` 语句；
+- 它的目标是：
+  - 先降低误关概率；
+  - 再把下一次故障的证据钉牢；
+  - 避免再次出现只有 `status=255/EXCEPTION`，却无法知道是谁关掉了内部 epoll fd 的情况。
+
+上线后的重点验证项：
+
+```bash
+journalctl -u accel-ppp -n 200 --no-pager | grep -E 'internal epoll fd|epoll_wait|refusing to close|fatal'
+tail -n 100 /var/log/accel-ppp/core.log
+tail -n 100 /var/log/accel-ppp/fatal.log
+```
+
+正常启动时应能看到：
+
+```text
+md: internal epoll fd=1024 created
+timer: internal epoll fd=1025 created
+```
+
+如果后续再次出现 `status=255/EXCEPTION`，则新的补丁应至少补齐以下其中一类证据：
+
+- `md:epoll_wait(fd=...)` / `timer:epoll_wait(fd=...)`
+- `triton: refusing to close internal fd=... at ...`
+- `fatal.log` 中的同类记录
+
+审核说明：
+
+- 该补丁的主要副作用是：fatal 发生时，`core.log` 与 `fatal.log` 中可能出现**重复的同一条 fatal 记录**；
+- 这是有意接受的取证代价，因为单次 fatal 远比平时普通日志稀少，重复一条日志的影响小于再次丢失证据的风险；
+- 当前本地仅完成源码静态审查和 diff 检查，**仍需在目标 Linux 构建环境完成一次实际编译与启动验证**，重点确认 `libtriton` 导出符号、`libl2tp.so` 装载以及启动日志行为。
