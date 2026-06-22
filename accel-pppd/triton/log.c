@@ -5,6 +5,7 @@
 #include <time.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <limits.h>
 
 #include "triton_p.h"
 
@@ -16,6 +17,7 @@
 
 static FILE *f_error;
 static FILE *f_debug;
+static char f_error_path[PATH_MAX];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void write_fatal_direct(const char *path, const char *date, int msec,
@@ -45,6 +47,9 @@ int log_init(void)
 			perror("log:log_error:open");
 			return -1;
 		}
+		snprintf(f_error_path, sizeof(f_error_path), "%s", log_error);
+	} else {
+		f_error_path[0] = '\0';
 	}
 	if (log_debug) {
 		f_debug = fopen(log_debug, "a");
@@ -105,7 +110,6 @@ void triton_fatal_log(const char *file, int line, const char *fmt, ...)
 	struct tm tm;
 	char date[64];
 	char msg[1024];
-	char *log_error = conf_get_opt("core","log-error");
 	int msec;
 	va_list ap;
 
@@ -129,7 +133,8 @@ void triton_fatal_log(const char *file, int line, const char *fmt, ...)
 	fflush(stderr);
 	pthread_mutex_unlock(&lock);
 
-	write_fatal_direct(log_error, date, msec, file, line, msg);
+	write_fatal_direct(f_error_path[0] ? f_error_path : NULL,
+			   date, msec, file, line, msg);
 	write_fatal_direct("/var/log/accel-ppp/fatal.log", date, msec, file, line, msg);
 
 	syslog(LOG_CRIT, "accel-ppp fatal:%s:%i: %s", file, line, msg);

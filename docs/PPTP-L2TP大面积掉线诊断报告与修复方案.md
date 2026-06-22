@@ -1763,3 +1763,384 @@ timer: internal epoll fd=1025 created
 - 该补丁的主要副作用是：fatal 发生时，`core.log` 与 `fatal.log` 中可能出现**重复的同一条 fatal 记录**；
 - 这是有意接受的取证代价，因为单次 fatal 远比平时普通日志稀少，重复一条日志的影响小于再次丢失证据的风险；
 - 当前本地仅完成源码静态审查和 diff 检查，**仍需在目标 Linux 构建环境完成一次实际编译与启动验证**，重点确认 `libtriton` 导出符号、`libl2tp.so` 装载以及启动日志行为。
+
+### 9.19 2026-06-22 补充：`md` handler fd 复用/误恢复问题与最终收敛实现
+
+在 2026-06-20 抓到：
+
+```text
+accel-ppp fatal:.../triton/md.c:...
+md:epoll_wait(fd=...): Bad file descriptor
+```
+
+之后，对 `triton/md.c` 的多轮复核又暴露出一个更隐蔽、但同样会导致线上异常的风险：**如果只按“fd 数字”恢复 epoll 注册，会把真实故障误判成可恢复竞态，甚至把 handler 重新挂到错误的 fd 上。**
+
+这条问题链需要和前面的 `1701` 主 socket 打满区分开来看：
+
+1. `1701` 主 socket 打满，解释的是 **L2TP 大面积掉线但 accel-ppp 仍存活**；
+2. `md:epoll_wait(...): EBADF`，解释的是 **accel-ppp 进程自身异常退出并被 systemd 重启**；
+3. `md` handler 的 fd 复用/误恢复，是在修复第 2 条时进一步发现的**源码级放大风险**，它会把“本应失败的坏 fd”伪装成“恢复成功”，或者把 handler 重新挂到一个已经被内核复用成别的对象的 fd 上。
+
+#### 9.19.1 为什么简单把 `ENOENT/EBADF` 当成 detach 是不安全的
+
+第一版修补里，曾尝试把：
+
+- `ENOENT`
+- `EBADF`
+
+都当成“fd 已 detach”处理，并在某些路径下直接返回成功。
+
+后续审核确认这样做有两个明显问题：
+
+1. **公共 `enable/disable` 路径会伪成功**
+
+   例如 L2TP server/tunnel 启动阶段：
+
+   ```c
+   if (triton_md_enable_handler(&udp_serv.hnd, MD_MODE_READ) < 0) {
+       ...
+   }
+   ```
+
+   如果底层 `epoll_ctl()` 已经拿到 `EBADF`，但 helper 仍返回 `0`，调用方就会误以为 handler 已成功加入 epoll，实际却收不到任何事件。
+
+2. **仅按 fd 数字重新 `EPOLL_CTL_ADD` 存在 fd 复用风险**
+
+   Linux 会快速复用 fd 数字。若原 fd 在 `ENOENT` 之后被关闭，并被别的 socket/文件重新占用同一个数字，那么：
+
+   ```c
+   epoll_ctl(epoll_fd, EPOLL_CTL_ADD, old_fd_number, ...)
+   ```
+
+   可能成功，但挂进去的已经不是原来的 open file description。后续这个 handler 会收到错误对象的事件，风险比直接失败更高。
+
+#### 9.19.2 当前工作区已落地的最终收敛方案
+
+当前工作区在 `triton` 的 `md` 子系统中新增了 **fd 身份 cookie** 概念，恢复逻辑不再只看“fd 数字是否还存在”，而是看“这个 fd 是否仍然代表当初注册进 epoll 的那个对象”。
+
+当前代码位置：
+
+- `accel-pppd/triton/triton_p.h`
+- `accel-pppd/triton/md.c`
+- `accel-pppd/triton/triton.c`
+- `tests/accel-pppd/general/test_triton_md_regressions.py`
+
+##### A. 为每个 `md` handler 记录 fd 身份
+
+`struct _triton_md_handler_t` 新增：
+
+```c
+dev_t fd_dev;
+ino_t fd_ino;
+unsigned int fd_cookie_valid:1;
+```
+
+含义：
+
+- `fd_dev` / `fd_ino`：通过 `fstat(fd)` 记录当前 fd 指向对象的 `(st_dev, st_ino)`；
+- `fd_cookie_valid`：说明这组 cookie 是否有效。
+
+对应 helper：
+
+- `md_sync_handler_fd_cookie()`：在注册/ADD 前同步 cookie；
+- `md_handler_fd_matches_cookie()`：判断当前 fd 是否仍然指向原对象；
+- `md_invalidate_handler_fd_cookie()`：在 unregister/reset 时清除 cookie。
+
+##### B. `enable/disable` 路径保留失败语义，不再吞掉坏 fd
+
+当前实现把公共路径和 rearm 路径分开：
+
+- `md_recover_handler_tracking()`：供 `triton_md_enable_handler()` / `triton_md_disable_handler()` 使用；
+- `md_recover_rearm_tracking()`：仅供 `md_rearm()` 使用。
+
+这意味着：
+
+1. **公共路径**
+   - `ENOENT` 且 fd cookie 仍匹配：允许尝试恢复注册；
+   - `EBADF` 或 `ENOENT` 但 cookie 已不匹配：重置内部状态并返回 `-1`；
+   - 调用方仍能感知失败，启动路径不会再“假成功”。
+
+2. **rearm 路径**
+   - 如果处于回调尾部，fd 已经被业务层关闭或替换，此时不再强行 fatal；
+   - 会清理 `events/mod/armed` 并把该 handler 按“已 detach/已替换”收口，避免把正常 teardown race 重新放大成进程崩溃。
+
+##### C. 只有在 cookie 仍匹配时才允许重挂 epoll
+
+`md_try_restore_epoll_registration()` 现在在尝试：
+
+```c
+EPOLL_CTL_ADD
+```
+
+之前，会先确认：
+
+```c
+md_handler_fd_matches_cookie(h)
+```
+
+如果 cookie 已经不匹配，则说明：
+
+- 该 fd 已经不是原对象；
+- 或原对象已关闭/被替换；
+- 或业务层已把这个 handler 关联到别的 fd。
+
+这时**不再允许做“按 fd 数字重挂”**，而是直接按失败/已替换收口。
+
+另外，ADD 成功后还会再次核对 cookie；如果发现“ADD 成功但对象已变”，当前实现会立刻：
+
+```c
+epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL)
+```
+
+把这次错误注册回滚掉，再按 `EBADF`/对象替换处理。
+
+##### D. 在真正进入 read/write 回调前再次做对象一致性检查
+
+`triton.c` 的 `ctx_thread()` 当前在处理 `pending_handlers` 时新增：
+
+```c
+if (!md_prepare_pending_handler(h))
+    continue;
+```
+
+`md_prepare_pending_handler()` 会在真正调用：
+
+- `h->ud->read(h->ud)`
+- `h->ud->write(h->ud)`
+
+之前再检查一次 fd cookie 是否仍匹配。若不匹配：
+
+- 清空该 handler 的 `events/mod/armed`；
+- 记录日志；
+- 跳过本次回调。
+
+这样可以避免“epoll 已经投递了旧事件，但业务回调真正执行时 fd 已经被替换”的场景。
+
+#### 9.19.3 现在线上故障链路如何归纳
+
+截至当前工作区，可以把本次故障整理为两条主线：
+
+##### 主线 1：L2TP 大面积掉线
+
+最强现场证据仍然是：
+
+- `122.246.5.130:1701` 主 socket 接收队列长期打满；
+- `/proc/net/snmp` 中 `Udp InErrors` 与 `RcvbufErrors` 同步增长；
+- 调大系统 `sysctl` 但不在 accel-ppp 里显式设置 server socket buffer 时，问题仍会反复出现。
+
+这条线的修复重点仍然是：
+
+1. `[l2tp] udp-rcvbuf / udp-sndbuf`
+2. 提高 `net.core.rmem_max / wmem_max`
+3. 只放大 `1701` 主 socket，不对所有 per-tunnel socket 盲目放大
+4. 对公网 UDP/1701 做入口限速和异常流量治理
+
+##### 主线 2：accel-ppp 自身异常重启
+
+最强现场证据仍然是：
+
+```text
+accel-ppp.service: Main process exited, code=exited, status=255/EXCEPTION
+accel-ppp fatal: ... md:epoll_wait(fd=...): Bad file descriptor
+```
+
+这条线当前更合理的判断是：
+
+1. `triton` 内部关键 fd 曾经遭遇误关、破坏或异常时序；
+2. 早期版本对 fatal 证据落盘不足，导致 `core.log` 可能为空；
+3. 后续修补不仅要补 fatal 证据，还要避免 handler 在恢复路径里“重挂到错误 fd”。
+
+因此，当前源码层的修复顺序是：
+
+1. **先补 fatal 旁路日志与内部 fd 保护**
+2. **再把 `md` handler 恢复逻辑从“按 fd 数字恢复”收紧为“按 fd 对象身份恢复”**
+
+#### 9.19.4 当前工作区已完成的验证
+
+当前新增/更新的源码级回归测试在：
+
+```text
+tests/accel-pppd/general/test_triton_md_regressions.py
+```
+
+覆盖点包括：
+
+1. `md` handler 记录并校验 fd identity cookie；
+2. `md_rearm()` 与 pending handler 路径拒绝被复用/替换后的 fd；
+3. 诊断版 systemd unit 以前台模式运行 accel-ppp，便于捕获 stdout/stderr。
+
+本地源码级验证命令：
+
+```bash
+python -m pytest -p no:cacheprovider D:\yu_work\accel-ppp\tests\accel-pppd\general\test_triton_md_regressions.py -q
+```
+
+当前结果：
+
+```text
+3 passed
+```
+
+需要明确：
+
+- 这里的验证是**源码级回归测试**；
+- 当前桌面工作区**没有 Linux 全量编译/运行环境**；
+- 仍需在目标 Linux 构建机完成一次实际编译、安装和启动验证。
+
+#### 9.19.5 建议的上线顺序
+
+1. **先上线诊断增强**
+   - `[core] log-error=/var/log/accel-ppp/core.log`
+   - 保留 `/var/log/accel-ppp/fatal.log`
+   - 必要时使用 `contrib/accel-ppp.service.diagnostic` 前台运行版 unit 做短时诊断
+
+2. **上线 `1701` 主 socket buffer 修复**
+   - 配置 `[l2tp] udp-rcvbuf/udp-sndbuf`
+   - 配套提高 sysctl
+   - 观察 `ss -u -n -m` 和 `/proc/net/snmp`
+
+3. **上线 `md` fd identity 收紧补丁**
+   - 防止 handler 恢复到错误 fd
+   - 避免公共启动路径把真实坏 fd 伪装成成功
+
+4. **最后做公网入口限速与 L2TP 控制面可靠性修复**
+   - UDP/1701 hashlimit/recent
+   - L2TP `EAGAIN` 三态语义修复
+   - `single-session=replace` 和 shaper/netlink 的后续收敛
+
+#### 9.19.6 这一轮修复的边界
+
+这轮修复**不是**在源码里“证明了是谁关闭了内部 epoll fd”，而是：
+
+1. 让下一次 fatal 更容易留下证据；
+2. 避免 `md` handler 在恢复路径里挂到错误对象；
+3. 避免公共启动/enable 路径把真实坏 fd 误判成成功；
+4. 允许回调尾部的正常 teardown race 被安全收口。
+
+当前仍需继续观察的剩余问题：
+
+- 谁在运行期关闭或污染了 `triton` 内部 `epoll_fd`；
+- 线上是否还存在批量 `close/open` fd 导致的高 churn 场景；
+- `1701` 主 socket buffer 放大后，在公网压力尖峰下是否仍会再次打满。
+
+### 9.20 外部代码审核建议复核与本轮修复
+
+本轮针对另一份外部 code review 建议，逐条做了源码复核，没有直接照单实现。
+
+#### 9.20.1 已确认成立并已修复的问题
+
+1. `triton_fatal_log()` 中直接再次调用 `conf_get_opt("core", "log-error")`
+   - 文件：`accel-pppd/triton/log.c`
+   - 结论：**成立，但属于局部止血，不是配置框架的彻底并发修复**
+   - 原因：
+     - `conf_get_opt()` 返回配置树内部字符串指针；
+     - `conf_reload()` 会释放旧配置树；
+     - `triton_fatal_log()` 在 fatal 路径里再次取配置并直接传给 `write_fatal_direct()`，存在在 reload 交叠时使用失效路径指针的风险。
+   - 本轮修复：
+     - `log_init()` 启动时把 `[core] log-error` 路径复制到静态缓存 `f_error_path`；
+     - `triton_fatal_log()` 不再在 fatal 路径里调用 `conf_get_opt()`，而是直接使用稳定副本；
+     - 继续保留 `/var/log/accel-ppp/fatal.log` 旁路落盘。
+   - 边界：
+     - 这不是对 `conf_get_opt()/conf_get_section()` 全项目并发语义的总修复；
+     - 只是把 fatal 证据落盘这条关键路径先收紧，避免再次因为 reload 时序导致 fatal 证据丢失。
+
+2. `l2tp_retransmit_head()` 在 `L2TP_SEND_AGAIN` 时不推进重传预算
+   - 文件：`accel-pppd/ctrl/l2tp/l2tp.c`
+   - 结论：**成立，且是当前轮必须修的 correctness 问题**
+   - 原因：
+     - 旧逻辑里只有真正 `sendto()` 成功后才 `++conn->retransmit` 并推进退避定时器；
+     - 如果 retransmission timer 超时后遇到 socket 长时间不可写，`rtms_pending` 会一直挂起，但重传预算不会减少；
+     - 结果是 tunnel 可能永久停留在“等待可写”的状态，而不会因超出 `max_retransmit` 被清理。
+   - 本轮修复：
+     - 新增 `l2tp_retransmit_advance()`，由 **timeout 触发的一次新重传尝试** 统一推进 `retransmit` 计数和 backoff timer；
+     - `l2tp_retransmit_head(conn, count_attempt)` 区分两种场景：
+       - `count_attempt=1`：来自 `l2tp_rtimeout()`，表示一次新的重传尝试，应消耗预算；
+       - `count_attempt=0`：来自 write-ready 回调，仅继续完成上一次已计数的尝试，不重复扣预算；
+     - 这样既避免“永久卡住”，也避免在 write-ready 高频重入时过快烧尽预算。
+
+3. `l2tp_conn_write()` 依赖被调函数副作用重新打开 WRITE handler
+   - 文件：`accel-pppd/ctrl/l2tp/l2tp.c`
+   - 结论：**成立，属于可维护性和正确性双重风险**
+   - 原因：
+     - 旧逻辑在进入 `l2tp_conn_write()` 时先 `triton_md_disable_handler(..., MD_MODE_WRITE)`；
+     - 后续若 `l2tp_send_ZLB()` / `l2tp_retransmit_head()` 遇到 `EAGAIN`，依赖这些被调函数内部偷偷 `triton_md_enable_handler()` 才能继续；
+     - 这种“控制流靠副作用续命”的模式很脆，后续重构极易漏掉。
+   - 本轮修复：
+     - 引入明确的发送结果状态：
+       - `L2TP_XMIT_IDLE`
+       - `L2TP_XMIT_PROGRESS`
+       - `L2TP_XMIT_BLOCKED`
+       - `L2TP_XMIT_ERROR`
+     - `l2tp_conn_write()` 和 `l2tp_conn_read()` 现在都显式识别 `L2TP_XMIT_BLOCKED`，并在调用点重新启用 WRITE handler；
+     - `l2tp_send_ZLB()` 也改成在 `EAGAIN` 时显式返回 `L2TP_XMIT_BLOCKED`；
+     - `l2tp_tunnel_push_sendqueue()` 保留其原有的内部 rearm 行为，避免影响其它非 write-callback 调用点。
+
+4. `packet.c` 中 `L2TP_SEND_AGAIN` 的包生命周期约定不够直观
+   - 文件：`accel-pppd/ctrl/l2tp/packet.c`
+   - 结论：**成立，适合作为注释性修复**
+   - 本轮修复：
+     - 补充注释说明：
+       - send queue / retransmission queue 中的 control packet 在 `EAGAIN` 后仍由队列持有，后续重试直接复用；
+       - ZLB 这类一次性包不会入队，重试时由调用方重新构造。
+
+#### 9.20.2 已复核但本轮不作为缺陷修复的问题
+
+1. `shaper.c::ev_ppp_finishing()` 中 `pd->down_speed/up_speed` 读取无锁
+   - 文件：`accel-pppd/shaper/shaper.c`
+   - 结论：**当前更像依赖上下文串行的实现前提，不构成这轮必须修的 bug**
+   - 依据：
+     - `shaper_change()` / `shaper_restore()` / `update_shaper_tr()` 都通过 `triton_context_call(pd->ses->ctrl->ctx, ...)` 投递到 session 的 `ctrl` 上下文执行；
+     - `ev_ppp_finishing()` 作为 `EV_SES_FINISHING` 回调，也运行在同一会话收尾链路；
+     - 当前更合理的判断是：它依赖 ctrl context 串行，不是无保护多线程同时读写。
+   - 处理意见：
+     - 这条可以在后续做注释澄清；
+     - 但不建议在不了解全部 session teardown 顺序前贸然加锁，避免破坏现有上下文模型。
+
+2. “UDP socket buffer 只对 server socket 设置”
+   - 文件：`accel-pppd/ctrl/l2tp/l2tp.c`
+   - 结论：**不是 bug，而是当前设计选择**
+   - 原因：
+     - 当前线上问题集中在 `122.246.5.130:1701` 主监听 socket；
+     - 只放大主 socket 可以避免按 tunnel / session 线性扩大内存占用；
+     - 这与前面现场诊断结论一致。
+
+#### 9.20.3 本轮新增/扩展的源码级回归测试
+
+文件：
+
+```text
+tests/accel-pppd/general/test_triton_md_regressions.py
+```
+
+新增覆盖点：
+
+1. `triton_fatal_log()` 不再在 fatal 路径重新读取 `conf_get_opt("core", "log-error")`；
+2. retransmission timeout 遇到 `EAGAIN` 时，重传预算和 backoff 仍会推进；
+3. `l2tp_conn_write()` / `l2tp_conn_read()` 显式处理 `L2TP_XMIT_BLOCKED`；
+4. `packet.c` 中补充了 `L2TP_SEND_AGAIN` 包生命周期注释。
+
+本地源码级验证命令：
+
+```bash
+python -m pytest -p no:cacheprovider D:\yu_work\accel-ppp\tests\accel-pppd\general\test_triton_md_regressions.py -q
+```
+
+当前结果：
+
+```text
+7 passed
+```
+
+#### 9.20.4 这一轮修复后的边界
+
+这一轮修复解决的是：
+
+1. fatal 证据路径再次依赖热重载配置指针的问题；
+2. L2TP 控制面在 UDP send buffer 持续满时可能“永远挂起不超限”的问题；
+3. write-ready 处理过度依赖被调函数副作用的问题。
+
+这一轮**没有**试图一次性解决的，是：
+
+1. `conf_get_opt()` / `conf_get_section()` 在全项目范围内的并发生命周期语义；
+2. 谁在运行期导致 `triton` 内部 epoll fd 异常；
+3. 全部 session teardown / shaper 事件顺序的彻底形式化约束。

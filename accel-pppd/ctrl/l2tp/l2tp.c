@@ -228,10 +228,17 @@ static void l2tp_rtimeout(struct triton_timer_t *t);
 static void l2tp_send_HELLO(struct triton_timer_t *t);
 static int l2tp_conn_read(struct triton_md_handler_t *);
 static int l2tp_conn_write(struct triton_md_handler_t *);
-static int l2tp_retransmit_head(struct l2tp_conn_t *conn);
+static int l2tp_retransmit_head(struct l2tp_conn_t *conn, int count_attempt);
 static void l2tp_session_free(struct l2tp_sess_t *sess);
 static void l2tp_tunnel_free(struct l2tp_conn_t *conn);
 static void apses_stop(void *data);
+
+enum l2tp_xmit_result {
+	L2TP_XMIT_ERROR = -1,
+	L2TP_XMIT_IDLE = 0,
+	L2TP_XMIT_PROGRESS = 1,
+	L2TP_XMIT_BLOCKED = 2,
+};
 
 static int l2tp_parse_sockbuf_opt(const char *name, const char *opt)
 {
@@ -876,7 +883,7 @@ static int l2tp_tunnel_push_sendqueue(struct l2tp_conn_t *conn)
 				   " peer's receive window is full (%hu messages)\n",
 				   conn->send_queue_len, conn->peer_rcv_wnd_sz);
 
-		return 0;
+		return send_blocked ? L2TP_XMIT_BLOCKED : L2TP_XMIT_IDLE;
 	}
 
 	/* At least one message sent, restart retransmission timer if necessary
@@ -895,7 +902,7 @@ static int l2tp_tunnel_push_sendqueue(struct l2tp_conn_t *conn)
 		}
 	}
 
-	return 1;
+	return L2TP_XMIT_PROGRESS;
 }
 
 static int l2tp_tunnel_send(struct l2tp_conn_t *conn,
@@ -2358,21 +2365,8 @@ err:
 	return -1;
 }
 
-static int l2tp_retransmit_head(struct l2tp_conn_t *conn)
+static int l2tp_retransmit_advance(struct l2tp_conn_t *conn)
 {
-	struct l2tp_packet_t *pack;
-	int send_res;
-
-	if (list_empty(&conn->rtms_queue)) {
-		log_tunnel(log_warn, conn,
-			   "impossible to handle retransmission:"
-			   " retransmission queue is empty\n");
-		conn->rtms_pending = 0;
-		return 0;
-	}
-
-	pack = list_first_entry(&conn->rtms_queue, typeof(*pack), entry);
-
 	if (conn->retransmit + 1 > conn->max_retransmit) {
 		log_tunnel(log_warn, conn,
 			   "no acknowledgement from peer after %i retransmissions,"
@@ -2380,30 +2374,6 @@ static int l2tp_retransmit_head(struct l2tp_conn_t *conn)
 		return -1;
 	}
 
-	log_tunnel(log_info2, conn, "retransmission #%i\n", conn->retransmit + 1);
-	if (conf_verbose) {
-		log_tunnel(log_info2, conn, "retransmit (timeout) ");
-		l2tp_packet_print(pack, log_info2);
-	}
-
-	send_res = __l2tp_tunnel_send(conn, pack);
-	if (send_res == L2TP_SEND_AGAIN) {
-		log_tunnel(log_info2, conn,
-			   "retransmission paused: socket is not writable\n");
-		conn->rtms_pending = 1;
-		triton_md_enable_handler(&conn->hnd, MD_MODE_WRITE);
-		return 0;
-	}
-
-	if (send_res < 0) {
-		log_tunnel(log_error, conn,
-			   "impossible to handle retransmission:"
-			   " sending packet failed, deleting tunnel\n");
-		return -1;
-	}
-
-	conn->rtms_pending = 0;
-	conn->zlb_pending = 0;
 	++conn->retransmit;
 
 	conn->rtimeout_timer.period *= 2;
@@ -2418,16 +2388,66 @@ static int l2tp_retransmit_head(struct l2tp_conn_t *conn)
 		return -1;
 	}
 
-	return 1;
+	return 0;
+}
+
+static int l2tp_retransmit_head(struct l2tp_conn_t *conn, int count_attempt)
+{
+	struct l2tp_packet_t *pack;
+	int send_res;
+
+	if (list_empty(&conn->rtms_queue)) {
+		log_tunnel(log_warn, conn,
+			   "impossible to handle retransmission:"
+			   " retransmission queue is empty\n");
+		conn->rtms_pending = 0;
+		return 0;
+	}
+
+	pack = list_first_entry(&conn->rtms_queue, typeof(*pack), entry);
+
+	if (count_attempt && l2tp_retransmit_advance(conn) < 0)
+		return -1;
+
+	log_tunnel(log_info2, conn, "retransmission #%i\n", conn->retransmit);
+	if (conf_verbose) {
+		log_tunnel(log_info2, conn, "retransmit (timeout) ");
+		l2tp_packet_print(pack, log_info2);
+	}
+
+	send_res = __l2tp_tunnel_send(conn, pack);
+	if (send_res == L2TP_SEND_AGAIN) {
+		log_tunnel(log_info2, conn,
+			   "retransmission paused: socket is not writable\n");
+		conn->rtms_pending = 1;
+		return L2TP_XMIT_BLOCKED;
+	}
+
+	if (send_res < 0) {
+		log_tunnel(log_error, conn,
+			   "impossible to handle retransmission:"
+			   " sending packet failed, deleting tunnel\n");
+		return -1;
+	}
+
+	conn->rtms_pending = 0;
+	conn->zlb_pending = 0;
+
+	return L2TP_XMIT_PROGRESS;
 }
 
 static void l2tp_rtimeout(struct triton_timer_t *tm)
 {
 	struct l2tp_conn_t *conn = container_of(tm, typeof(*conn),
 						 rtimeout_timer);
+	int res;
 
-	if (l2tp_retransmit_head(conn) >= 0)
+	res = l2tp_retransmit_head(conn, 1);
+	if (res >= 0) {
+		if (res == L2TP_XMIT_BLOCKED)
+			triton_md_enable_handler(&conn->hnd, MD_MODE_WRITE);
 		return;
+	}
 
 	triton_timer_del(tm);
 	l2tp_tunnel_free(conn);
@@ -2470,8 +2490,8 @@ static int l2tp_send_ZLB(struct l2tp_conn_t *conn)
 	if (res == L2TP_SEND_AGAIN) {
 		log_tunnel(log_info2, conn, "postponing ZLB: socket is not writable\n");
 		conn->zlb_pending = 1;
-		triton_md_enable_handler(&conn->hnd, MD_MODE_WRITE);
-		res = 0;
+		l2tp_packet_free(pack);
+		return L2TP_XMIT_BLOCKED;
 	} else if (res < 0) {
 		log_tunnel(log_error, conn, "impossible to send ZLB:"
 			   " sending packet failed\n");
@@ -2487,38 +2507,54 @@ static int l2tp_send_ZLB(struct l2tp_conn_t *conn)
 static int l2tp_conn_write(struct triton_md_handler_t *h)
 {
 	struct l2tp_conn_t *conn = container_of(h, typeof(*conn), hnd);
+	int res;
 
 	tunnel_hold(conn);
 
 	triton_md_disable_handler(h, MD_MODE_WRITE);
 
-	if (conn->zlb_pending && l2tp_send_ZLB(conn) < 0) {
-		log_tunnel(log_error, conn,
-			   "impossible to handle write-ready event:"
-			   " sending pending ZLB failed, deleting tunnel\n");
-		l2tp_tunnel_free(conn);
-		goto err;
+	if (conn->zlb_pending) {
+		res = l2tp_send_ZLB(conn);
+		if (res < 0) {
+			log_tunnel(log_error, conn,
+				   "impossible to handle write-ready event:"
+				   " sending pending ZLB failed, deleting tunnel\n");
+			l2tp_tunnel_free(conn);
+			goto err;
+		}
+		if (res == L2TP_XMIT_BLOCKED) {
+			triton_md_enable_handler(&conn->hnd, MD_MODE_WRITE);
+			goto out;
+		}
 	}
-	if (conn->zlb_pending)
-		goto out;
 
-	if (conn->rtms_pending && l2tp_retransmit_head(conn) < 0) {
-		log_tunnel(log_error, conn,
-			   "impossible to handle write-ready event:"
-			   " retransmitting pending message failed, deleting tunnel\n");
-		l2tp_tunnel_free(conn);
-		goto err;
+	if (conn->rtms_pending) {
+		res = l2tp_retransmit_head(conn, 0);
+		if (res < 0) {
+			log_tunnel(log_error, conn,
+				   "impossible to handle write-ready event:"
+				   " retransmitting pending message failed, deleting tunnel\n");
+			l2tp_tunnel_free(conn);
+			goto err;
+		}
+		if (res == L2TP_XMIT_BLOCKED) {
+			triton_md_enable_handler(&conn->hnd, MD_MODE_WRITE);
+			goto out;
+		}
 	}
-	if (conn->rtms_pending)
-		goto out;
 
-	if (l2tp_tunnel_push_sendqueue(conn) < 0) {
+	res = l2tp_tunnel_push_sendqueue(conn);
+	if (res < 0) {
 		log_tunnel(log_error, conn,
 			   "impossible to handle write-ready event:"
 			   " transmitting messages from send queue failed,"
 			   " deleting tunnel\n");
 		l2tp_tunnel_free(conn);
 		goto err;
+	}
+	if (res == L2TP_XMIT_BLOCKED) {
+		triton_md_enable_handler(&conn->hnd, MD_MODE_WRITE);
+		goto out;
 	}
 
 	if (conn->state == STATE_FIN && list_empty(&conn->send_queue) &&
@@ -4863,13 +4899,16 @@ static int l2tp_conn_read(struct triton_md_handler_t *h)
 		goto err_tunfree;
 	}
 
-	if (l2tp_tunnel_reply(conn, need_ack) < 0) {
+	res = l2tp_tunnel_reply(conn, need_ack);
+	if (res < 0) {
 		log_tunnel(log_error, conn,
 			   "impossible to reply to incoming messages:"
 			   " message transmission failed,"
 			   " deleting tunnel\n");
 		goto err_tunfree;
 	}
+	if (res == L2TP_XMIT_BLOCKED || conn->zlb_pending || conn->rtms_pending)
+		triton_md_enable_handler(&conn->hnd, MD_MODE_WRITE);
 
 	if (conn->state == STATE_FIN && list_empty(&conn->send_queue) &&
 	    list_empty(&conn->rtms_queue)) {

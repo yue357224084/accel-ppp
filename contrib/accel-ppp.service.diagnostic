@@ -1,0 +1,18 @@
+[Unit]
+Description=Accel-PPP (Diagnostic Foreground Mode)
+After=network.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/mkdir -p /var/log/accel-ppp
+ExecStart=/usr/sbin/accel-pppd -p /var/run/accel-pppd.pid -c /etc/accel-ppp.conf
+StandardOutput=append:/var/log/accel-ppp/service.log
+StandardError=append:/var/log/accel-ppp/service-error.log
+ExecReload=/bin/kill -SIGUSR1 $MAINPID
+Restart=on-failure
+RestartSec=1
+LimitCORE=infinity
+
+[Install]
+WantedBy=multi-user.target
+Alias=accel-ppp.service

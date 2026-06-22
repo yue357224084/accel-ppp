@@ -2,6 +2,7 @@
 #define TRITON_P_H
 
 #include <pthread.h>
+#include <sys/types.h>
 #include <ucontext.h>
 #include <sys/epoll.h>
 
@@ -61,7 +62,10 @@ struct _triton_md_handler_t
 	struct epoll_event epoll_event;
 	uint32_t trig_epoll_events;
 	int pending;
+	dev_t fd_dev;
+	ino_t fd_ino;
 	unsigned int trig_level:1;
+	unsigned int fd_cookie_valid:1;
 	unsigned int armed:1;
 	unsigned int mod:1;
 	struct triton_md_handler_t *ud;
@@ -107,6 +111,7 @@ int event_init();
 void md_run();
 void md_terminate();
 void md_rearm(struct _triton_md_handler_t *h);
+int md_prepare_pending_handler(struct _triton_md_handler_t *h);
 int md_is_internal_fd(int fd);
 void timer_run();
 void timer_terminate();

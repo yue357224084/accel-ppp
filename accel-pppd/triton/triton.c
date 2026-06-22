@@ -393,6 +393,8 @@ static void ctx_thread(struct _triton_context_t *ctx)
 			triton_stat_md_handler_pending_dec();
 
 			h->armed = 0;
+			if (!md_prepare_pending_handler(h))
+				continue;
 
 			if ((events & (EPOLLIN | EPOLLERR | EPOLLHUP)) && (h->epoll_event.events & EPOLLIN)) {
 				if (h->ud && h->ud->read) {

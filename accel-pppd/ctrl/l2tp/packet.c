@@ -566,6 +566,10 @@ int l2tp_packet_send(int sock, struct l2tp_packet_t *pack)
 
 	if (n < 0) {
 		if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			/* Queue-backed control packets stay enqueued for a later
+			 * retry. One-shot packets such as ZLB are rebuilt by
+			 * the caller before retrying the send path.
+			 */
 			if (conf_verbose)
 				log_warn("l2tp: send buffer is full, retry later\n");
 			return L2TP_SEND_AGAIN;

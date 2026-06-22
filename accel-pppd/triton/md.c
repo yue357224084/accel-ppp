@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 
 #include "triton_p.h"
 
@@ -23,6 +24,180 @@ static mempool_t *md_pool;
 static pthread_mutex_t freed_list_lock = PTHREAD_MUTEX_INITIALIZER;
 static LIST_HEAD(freed_list);
 static LIST_HEAD(freed_list2);
+
+static void md_invalidate_handler_fd_cookie(struct _triton_md_handler_t *h)
+{
+	h->fd_dev = 0;
+	h->fd_ino = 0;
+	h->fd_cookie_valid = 0;
+}
+
+static int md_sync_handler_fd_cookie(struct _triton_md_handler_t *h)
+{
+	struct stat st;
+
+	if (!h || !h->ud || h->ud->fd < 0 || fstat(h->ud->fd, &st)) {
+		if (h)
+			md_invalidate_handler_fd_cookie(h);
+		return -1;
+	}
+
+	h->fd_dev = st.st_dev;
+	h->fd_ino = st.st_ino;
+	h->fd_cookie_valid = 1;
+	return 0;
+}
+
+static int md_handler_fd_matches_cookie(struct _triton_md_handler_t *h)
+{
+	struct stat st;
+
+	if (!h || !h->ud || !h->fd_cookie_valid)
+		return 0;
+
+	if (h->ud->fd < 0 || fstat(h->ud->fd, &st))
+		return 0;
+
+	return st.st_dev == h->fd_dev && st.st_ino == h->fd_ino;
+}
+
+static void md_fatal_epoll_ctl_error(int fd, int err)
+{
+	triton_fatal_log(__FILE__, __LINE__,
+		"md:epoll_ctl(epoll_fd=%d, fd=%d): %s",
+		epoll_fd, fd, strerror(err));
+	abort();
+}
+
+static int md_handle_epoll_ctl_error(int fd, int err)
+{
+	if (err == ENOENT) {
+		triton_log_error("md:epoll_ctl: fd %d already detached: %s",
+				 fd, strerror(err));
+		return 0;
+	}
+
+	if (err == EBADF) {
+		triton_log_error("md:epoll_ctl: fd %d invalid: %s",
+				 fd, strerror(err));
+		return -1;
+	}
+
+	md_fatal_epoll_ctl_error(fd, err);
+	return -1;
+}
+
+static void md_reset_handler_tracking(struct _triton_md_handler_t *h)
+{
+	h->epoll_event.events = 0;
+	h->mod = 0;
+	h->armed = 0;
+	md_invalidate_handler_fd_cookie(h);
+}
+
+static int md_try_restore_epoll_registration(struct _triton_md_handler_t *h, int *err)
+{
+	int fd;
+	int i;
+
+	if (!h || !h->ud || !h->epoll_event.events)
+		return -1;
+
+	if (!md_handler_fd_matches_cookie(h))
+		return -1;
+
+	fd = h->ud->fd;
+	triton_log_error("md:epoll_ctl: fd %d missing from epoll set, re-registering", fd);
+
+	for (i = 0; i < 2; i++) {
+		if (!epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &h->epoll_event)) {
+			if (!md_handler_fd_matches_cookie(h)) {
+				epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+				*err = EBADF;
+				return -1;
+			}
+			return 0;
+		}
+
+		*err = errno;
+		if (*err != EEXIST)
+			return -1;
+
+		if (!epoll_ctl(epoll_fd, EPOLL_CTL_MOD, fd, &h->epoll_event)) {
+			if (!md_handler_fd_matches_cookie(h)) {
+				epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+				*err = EBADF;
+				return -1;
+			}
+			return 0;
+		}
+
+		*err = errno;
+		if (*err != ENOENT)
+			return -1;
+	}
+
+	return -1;
+}
+
+static int md_recover_handler_tracking(struct _triton_md_handler_t *h, int err)
+{
+	int fd = h && h->ud ? h->ud->fd : -1;
+	int fd_matches = md_handler_fd_matches_cookie(h);
+
+	if (err == ENOENT && fd_matches && !md_try_restore_epoll_registration(h, &err))
+		return 0;
+
+	md_reset_handler_tracking(h);
+
+	if ((err == ENOENT || err == EBADF) && !fd_matches) {
+		triton_log_error("md:epoll_ctl: fd %d no longer refers to the registered object", fd);
+		return -1;
+	}
+
+	if (err == EBADF)
+		md_fatal_epoll_ctl_error(fd, err);
+
+	return md_handle_epoll_ctl_error(fd, err);
+}
+
+static int md_recover_rearm_tracking(struct _triton_md_handler_t *h, int err)
+{
+	int fd = h && h->ud ? h->ud->fd : -1;
+	int fd_matches = md_handler_fd_matches_cookie(h);
+
+	if (err == ENOENT && fd_matches && !md_try_restore_epoll_registration(h, &err))
+		return 0;
+
+	if ((err == ENOENT || err == EBADF) && !fd_matches) {
+		md_reset_handler_tracking(h);
+		triton_log_error("md:epoll_ctl: fd %d already detached or replaced: %s",
+				 fd, strerror(err));
+		return 0;
+	}
+
+	md_reset_handler_tracking(h);
+	if (err == EBADF)
+		md_fatal_epoll_ctl_error(fd, err);
+
+	return md_handle_epoll_ctl_error(fd, err);
+}
+
+int md_prepare_pending_handler(struct _triton_md_handler_t *h)
+{
+	int fd;
+
+	if (!h || !h->ud)
+		return 0;
+
+	if (md_handler_fd_matches_cookie(h))
+		return 1;
+
+	fd = h->ud->fd;
+	md_reset_handler_tracking(h);
+	triton_log_error("md:pending: fd %d no longer refers to the registered object", fd);
+	return 0;
+}
 
 static int create_internal_epoll_fd(void)
 {
@@ -157,6 +332,7 @@ void __export triton_md_register_handler(struct triton_context_t *ctx, struct tr
 	struct _triton_md_handler_t *h = mempool_alloc(md_pool);
 	memset(h, 0, sizeof(*h));
 	h->ud = ud;
+	md_sync_handler_fd_cookie(h);
 	h->epoll_event.data.ptr = h;
 	if (ctx)
 		h->ctx = (struct _triton_context_t *)ctx->tpd;
@@ -188,6 +364,8 @@ void __export triton_md_unregister_handler(struct triton_md_handler_t *ud, int c
 		close(ud->fd);
 		ud->fd = -1;
 	}
+
+	md_invalidate_handler_fd_cookie(h);
 
 	spin_lock(&h->ctx->lock);
 	h->ud = NULL;
@@ -227,26 +405,28 @@ int __export triton_md_enable_handler(struct triton_md_handler_t *ud, int mode)
 		return 0;
 
 	if (events) {
-		if (h->armed)
+		if (h->armed) {
+			if (!md_handler_fd_matches_cookie(h))
+				return md_recover_handler_tracking(h, EBADF);
 			r = epoll_ctl(epoll_fd, EPOLL_CTL_MOD, h->ud->fd, &h->epoll_event);
-		else {
+		} else {
 			h->mod = 1;
 			r = 0;
 		}
-	} else
-		r = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, h->ud->fd, &h->epoll_event);
+	} else {
+		int fd = h->ud->fd;
+
+		if (md_sync_handler_fd_cookie(h))
+			return -1;
+		r = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &h->epoll_event);
+		if (!r && !md_handler_fd_matches_cookie(h)) {
+			epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+			return md_recover_handler_tracking(h, EBADF);
+		}
+	}
 
 	if (r) {
-		int err = errno;
-
-		if (err == EBADF || err == ENOENT) {
-			triton_log_error("md:epoll_ctl: fd %d already detached: %s",
-					 ud->fd, strerror(err));
-			return 0;
-		}
-
-		triton_log_error("md:epoll_ctl: %s", strerror(err));
-		abort();
+		return md_recover_handler_tracking(h, errno);
 	}
 
 	return r;
@@ -273,20 +453,23 @@ int __export triton_md_disable_handler(struct triton_md_handler_t *ud,int mode)
 		return 0;
 
 	if (h->epoll_event.events) {
-		if (h->armed)
+		if (h->armed) {
+			if (!md_handler_fd_matches_cookie(h))
+				return md_recover_handler_tracking(h, EBADF);
 			r = epoll_ctl(epoll_fd, EPOLL_CTL_MOD, h->ud->fd, &h->epoll_event);
-		else {
+		} else {
 			h->mod = 1;
 			r = 0;
 		}
 	} else {
+		if (!md_handler_fd_matches_cookie(h))
+			return md_recover_handler_tracking(h, EBADF);
 		h->mod = 0;
 		r = epoll_ctl(epoll_fd, EPOLL_CTL_DEL, h->ud->fd, NULL);
 	}
 
 	if (r) {
-		triton_log_error("md:epoll_ctl: %s",strerror(errno));
-		abort();
+		return md_recover_handler_tracking(h, errno);
 	}
 
 	return r;
@@ -301,7 +484,19 @@ void __export triton_md_set_trig(struct triton_md_handler_t *ud, int mode)
 void md_rearm(struct _triton_md_handler_t *h)
 {
 	if (h->mod) {
-		epoll_ctl(epoll_fd, EPOLL_CTL_MOD, h->ud->fd, &h->epoll_event);
+		if (!md_handler_fd_matches_cookie(h)) {
+			md_recover_rearm_tracking(h, EBADF);
+			if (!h->epoll_event.events)
+				return;
+		}
+
+		if (epoll_ctl(epoll_fd, EPOLL_CTL_MOD, h->ud->fd, &h->epoll_event)) {
+			int err = errno;
+
+			md_recover_rearm_tracking(h, err);
+			if (!h->epoll_event.events)
+				return;
+		}
 		h->mod = 0;
 	}
 
