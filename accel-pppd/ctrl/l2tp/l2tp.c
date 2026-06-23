@@ -85,8 +85,18 @@ static void l2tp_close_md_fd(int fd, const char *where)
 	if (fd < 0)
 		return;
 
-	triton_guard_internal_fd(fd, where);
-	close(fd);
+	triton_close_fd(fd, where);
+}
+
+static void l2tp_close_data_fd(int *fd, const char *where)
+{
+	if (!fd || *fd < 0)
+		return;
+
+	if (triton_close_fd(*fd, where) < 0)
+		log_error("l2tp: refusing to close fd %d at %s: %s\n",
+			  *fd, where, strerror(errno));
+	*fd = -1;
 }
 
 static uint16_t conf_recv_window = DEFAULT_RECV_WINDOW;
@@ -1252,8 +1262,7 @@ static void __session_destroy(struct l2tp_sess_t *sess)
 
 	pthread_mutex_destroy(&sess->apses_lock);
 
-	if (sess->ppp.fd >= 0)
-		close(sess->ppp.fd);
+	l2tp_close_data_fd(&sess->ppp.fd, "l2tp:session-destroy");
 	if (sess->ppp.ses.chan_name)
 		_free(sess->ppp.ses.chan_name);
 	if (sess->ctrl.calling_station_id)
@@ -2292,10 +2301,7 @@ out_err:
 		_free(sess->ppp.ses.chan_name);
 		sess->ppp.ses.chan_name = NULL;
 	}
-	if (sess->ppp.fd >= 0) {
-		close(sess->ppp.fd);
-		sess->ppp.fd = -1;
-	}
+	l2tp_close_data_fd(&sess->ppp.fd, "l2tp:session-start-error");
 	return -1;
 }
 
@@ -5520,7 +5526,7 @@ static void l2tp_init(void)
 
 	fd = socket(AF_PPPOX, SOCK_DGRAM, PX_PROTO_OL2TP);
 	if (fd >= 0)
-		close(fd);
+		triton_close_fd(fd, "l2tp:module-probe");
 	else if (system("modprobe -q pppol2tp || modprobe -q l2tp_ppp"))
 		log_warn("unable to load l2tp kernel module\n");
 

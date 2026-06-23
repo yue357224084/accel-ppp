@@ -51,7 +51,7 @@ static int create_internal_epoll_fd(void)
 	high_fd = fcntl(fd, F_DUPFD, 1024);
 #endif
 	if (high_fd >= 0) {
-		close(fd);
+		triton_close_fd(fd, "timer:create-internal-epoll");
 		fd = high_fd;
 		if (fcntl(fd, F_SETFD, FD_CLOEXEC))
 			triton_log_error("timer: failed to set high epoll fd close-on-exec: %s", strerror(errno));
@@ -65,14 +65,7 @@ static int create_internal_epoll_fd(void)
 
 static void close_timer_fd(int fd, const char *where)
 {
-	if (fd == epoll_fd) {
-		triton_fatal_log(__FILE__, __LINE__,
-			"timer: refusing to close internal epoll fd=%d at %s",
-			fd, where);
-		_exit(-1);
-	}
-
-	close(fd);
+	triton_close_fd(fd, where);
 }
 
 int timer_init(void)

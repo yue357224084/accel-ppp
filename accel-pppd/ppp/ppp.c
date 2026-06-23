@@ -62,6 +62,17 @@ static void _free_layers(struct ppp_t *);
 static void start_first_layer(struct ppp_t *);
 static int setup_ppp_mru(struct ppp_t *ppp);
 
+static void ppp_close_fd(int *fd, const char *where)
+{
+	if (!fd || *fd < 0)
+		return;
+
+	if (triton_close_fd(*fd, where) < 0)
+		log_error("ppp: refusing to close fd %d at %s: %s\n",
+			  *fd, where, strerror(errno));
+	*fd = -1;
+}
+
 void __export ppp_init(struct ppp_t *ppp)
 {
 	memset(ppp, 0, sizeof(*ppp));
@@ -128,7 +139,7 @@ int __export establish_ppp(struct ppp_t *ppp)
 	return 0;
 
 exit_close_chan:
-	close(ppp->chan_fd);
+	ppp_close_fd(&ppp->chan_fd, "ppp:establish-close-chan");
 
 	return -1;
 }
@@ -208,8 +219,7 @@ int __export connect_ppp_channel(struct ppp_t *ppp)
 	return 0;
 
 exit_close_unit:
-	close(ppp->unit_fd);
-	ppp->unit_fd = -1;
+	ppp_close_fd(&ppp->unit_fd, "ppp:connect-close-unit");
 exit:
 	return -1;
 }
@@ -217,8 +227,7 @@ exit:
 static void destroy_ppp_channel(struct ppp_t *ppp)
 {
 	triton_md_unregister_handler(&ppp->chan_hnd, 1);
-	close(ppp->fd);
-	ppp->fd = -1;
+	ppp_close_fd(&ppp->fd, "ppp:destroy-channel-pppox");
 	ppp->chan_fd = -1;
 
 	_free_layers(ppp);
@@ -343,7 +352,9 @@ static void *uc_thread(void *unused)
 
 			mempool_free(uc);
 
-			close(fd);
+			if (triton_close_fd(fd, "ppp:unit-cache-trim") < 0)
+				log_error("ppp: refusing to close cached unit fd %d: %s\n",
+					  fd, strerror(errno));
 			continue;
 		}
 		pthread_cond_wait(&uc_cond, &uc_lock);

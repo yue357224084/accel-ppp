@@ -219,7 +219,7 @@ static int create_internal_epoll_fd(void)
 	high_fd = fcntl(fd, F_DUPFD, 1024);
 #endif
 	if (high_fd >= 0) {
-		close(fd);
+		triton_close_fd(fd, "md:create-internal-epoll");
 		fd = high_fd;
 		if (fcntl(fd, F_SETFD, FD_CLOEXEC))
 			triton_log_error("md: failed to set high epoll fd close-on-exec: %s", strerror(errno));
@@ -351,17 +351,10 @@ void __export triton_md_unregister_handler(struct triton_md_handler_t *ud, int c
 {
 	struct _triton_md_handler_t *h = (struct _triton_md_handler_t *)ud->tpd;
 
-	if (c && ud->fd == epoll_fd) {
-		triton_fatal_log(__FILE__, __LINE__,
-			"md: refusing to close internal epoll fd=%d from handler=%p",
-			ud->fd, ud);
-		_exit(-1);
-	}
-
 	triton_md_disable_handler(ud, MD_MODE_READ | MD_MODE_WRITE);
 
 	if (c) {
-		close(ud->fd);
+		triton_close_fd(ud->fd, "md:unregister-handler");
 		ud->fd = -1;
 	}
 

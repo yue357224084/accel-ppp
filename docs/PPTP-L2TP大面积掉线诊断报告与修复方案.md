@@ -2144,3 +2144,171 @@ python -m pytest -p no:cacheprovider D:\yu_work\accel-ppp\tests\accel-pppd\gener
 1. `conf_get_opt()` / `conf_get_section()` 在全项目范围内的并发生命周期语义；
 2. 谁在运行期导致 `triton` 内部 epoll fd 异常；
 3. 全部 session teardown / shaper 事件顺序的彻底形式化约束。
+
+### 9.21 2026-06-23 补充：`triton_close_fd` 统一安全关闭与 fd 误关防护收敛
+
+2026-06-23 06:13:35 线上再次出现：
+
+```text
+md:epoll_wait(fd=1024): Bad file descriptor
+accel-ppp.service: Main process exited, code=exited, status=255/EXCEPTION
+```
+
+同日 01:19:10 也有同类记录：
+
+```text
+timer:epoll_wait(fd=1025): Bad file descriptor
+```
+
+这说明内部 epoll fd 仍然会被某条 close 路径误关。前几轮的 fd cookie 机制（9.19）在 epoll 操作层面做了防御，但没有覆盖所有 `close()` 调用点。本轮修复的目标是：**把分散的 `_exit(-1)` 守卫收敛为统一的非致命安全关闭函数，并覆盖 PPP/L2TP 所有 fd 关闭路径。**
+
+#### 9.21.1 设计变更：从 fatal exit 到 non-fatal refusal
+
+旧策略（9.17/9.18）：
+
+```c
+if (fd == epoll_fd) {
+    triton_fatal_log(...);
+    _exit(-1);  // 进程确定性死亡
+}
+close(fd);
+```
+
+新策略：
+
+```c
+int triton_close_fd(int fd, const char *where)
+{
+    if (fd < 0)
+        return 0;
+    if (md_is_internal_fd(fd) || timer_is_internal_fd(fd)) {
+        triton_fatal_log(__FILE__, __LINE__,
+            "triton: refusing to close internal fd=%d at %s",
+            fd, where ? where : "unknown");
+        errno = EBADF;
+        return -1;  // 拒绝关闭，但不 kill 进程
+    }
+    return close(fd);
+}
+```
+
+**权衡分析**：
+
+| 场景 | 旧策略 | 新策略 |
+|------|--------|--------|
+| 内部 fd 被误关 | 进程立即死亡，systemd 重启 | 拒绝关闭，fd 保持有效，epoll 继续工作 |
+| 正常 fd 关闭 | 正常 close | 正常 close（不触发 guard） |
+| 误关后再次使用 | N/A | cookie 机制在 epoll 操作层拦截 |
+
+选择 non-fatal 的理由：`_exit(-1)` 导致确定性业务中断（所有 session 掉线）；refusal 至少让 epoll 事件循环保持存活，已有 session 有机会继续工作。
+
+#### 9.21.2 覆盖的 fd 关闭路径
+
+**PPP 层**（`accel-pppd/ppp/ppp.c`）：
+
+新增 `ppp_close_fd(int *fd, const char *where)` 包装函数，改用 `triton_close_fd`。覆盖 4 处：
+
+| 调用点 | fd 类型 | 典型号段 |
+|--------|---------|----------|
+| `establish_ppp` error path | chan_fd（pppox） | < 100 |
+| `connect_ppp_channel` error path | unit_fd（ppp unit） | < 100 |
+| `destroy_ppp_channel` | ppp->fd（pppox） | < 100 |
+| `uc_thread` unit cache trim | unit cache fd | < 100 |
+
+**L2TP 层**（`accel-pppd/ctrl/l2tp/l2tp.c`）：
+
+新增 `l2tp_close_data_fd(int *fd, const char *where)` 包装函数。覆盖 3 处：
+
+| 调用点 | fd 类型 | 典型号段 |
+|--------|---------|----------|
+| `__session_destroy` | sess->ppp.fd（pppox） | < 100 |
+| `l2tp_session_start` error path | sess->ppp.fd（pppox） | < 100 |
+| `l2tp_init` module probe | socket() 探测 fd | 可变 |
+
+`l2tp_close_md_fd()` 从 `triton_guard_internal_fd` + `close` 改为 `triton_close_fd`，覆盖 tunnel fd（UDP socket，号段 > 1026）。
+
+**triton 层**（`accel-pppd/triton/md.c`、`timer.c`）：
+
+- `md.c::triton_md_unregister_handler()`：移除旧的 `fd == epoll_fd` + `_exit(-1)` 守卫，改用 `triton_close_fd`
+- `timer.c::close_timer_fd()`：同上
+- `md.c::create_internal_epoll_fd()`：`close(fd)` → `triton_close_fd(fd, ...)`（此时 epoll_fd 仍为 -1，不触发 guard）
+- `timer.c::create_internal_epoll_fd()`：同上
+
+#### 9.21.3 `ppp_close_fd` / `l2tp_close_data_fd` 的 `*fd = -1` 语义
+
+两个包装函数都无论 close 成功或被拒绝，都将 `*fd` 设为 -1：
+
+```c
+if (triton_close_fd(*fd, where) < 0)
+    log_error(...);
+*fd = -1;  // 无论成功失败都清空
+```
+
+这样做的原因：
+
+1. `triton_close_fd` 返回 -1 的唯一条件是 fd 等于内部 epoll fd（1024/1025）；
+2. pppox/unit/session fd 号段 < 100，不可能等于 1024/1025，refusal 路径实际不会触发；
+3. 如果 `close()` 系统调用本身失败（EIO 等），`*fd = -1` 防止 double-close，double-close 比 fd 泄漏更危险（可能关闭已复用该号的其他 fd）。
+
+#### 9.21.4 L2TP module probe 修复
+
+```c
+// 修复前
+fd = socket(AF_PPPOX, SOCK_DGRAM, PX_PROTO_OL2TP);
+if (fd >= 0)
+    close(fd);  // 裸 close
+
+// 修复后
+fd = socket(AF_PPPOX, SOCK_DGRAM, PX_PROTO_OL2TP);
+if (fd >= 0)
+    triton_close_fd(fd, "l2tp:module-probe");
+```
+
+`socket()` 返回最小可用 fd。正常运行时 epoll fd（1024/1025）始终存活，`socket()` 不会返回该号段。但在 epoll fd 被外部关闭后 fd 号被释放的场景下，`socket()` 可能复用该号。统一使用 `triton_close_fd` 是正确的防御。
+
+#### 9.21.5 本轮新增的回归测试
+
+文件：`tests/accel-pppd/general/test_triton_md_regressions.py`
+
+新增 `test_internal_epoll_fd_close_guard_covers_ppp_and_l2tp_close_paths`，覆盖：
+
+1. `triton_close_fd` 存在且包含内部 fd 检查；
+2. md.c / timer.c 中旧的 `_exit(-1)` 守卫已移除；
+3. PPP 的 `ppp_close_fd`、unit-cache 路径使用安全关闭；
+4. L2TP 的 session-destroy、session-start-error、module-probe 路径使用安全关闭。
+
+本地验证：
+
+```bash
+python -m pytest -p no:cacheprovider D:\yu_work\accel-ppp\tests\accel-pppd\general\test_triton_md_regressions.py -q
+```
+
+当前结果：
+
+```text
+8 passed
+```
+
+#### 9.21.6 本轮修复后的边界
+
+本轮修复解决的是：
+
+1. 内部 epoll fd 被误关时进程确定性死亡的问题（降级为 non-fatal refusal）；
+2. PPP/L2TP 所有 fd 关闭路径未经过安全检查的问题；
+3. L2TP module probe 使用裸 close 的问题。
+
+本轮**没有**试图解决的：
+
+1. 谁在运行期关闭了内部 epoll fd（根因仍未知，需要继续观察 `triton: refusing to close` 日志定位）；
+2. `backup_file.c`、`cli/telnet.c` 等模块的裸 `close()` 调用（短生命周期 fd，风险低）；
+3. `conf_get_opt()` 全项目并发生命周期语义。
+
+上线后重点验证：
+
+```bash
+# 正常启动应看到
+journalctl -u accel-ppp -n 50 --no-pager | grep -E 'internal epoll fd|refusing to close'
+
+# 如果再次出现 epoll_wait EBADF，新补丁应至少记录是谁试图关闭内部 fd
+journalctl -u accel-ppp --no-pager | grep -E 'triton: refusing to close'
+```

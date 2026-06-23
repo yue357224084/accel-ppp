@@ -199,3 +199,24 @@ def test_l2tp_send_again_documents_packet_retry_lifetime():
 
     assert "Queue-backed control packets stay enqueued for a later" in source
     assert "retry. One-shot packets such as ZLB are rebuilt by" in source
+
+
+def test_internal_epoll_fd_close_guard_covers_ppp_and_l2tp_close_paths():
+    triton_header = _read_repo_file("accel-pppd", "triton", "triton.h")
+    triton_source = _read_repo_file("accel-pppd", "triton", "triton.c")
+    md_source = _read_repo_file("accel-pppd", "triton", "md.c")
+    timer_source = _read_repo_file("accel-pppd", "triton", "timer.c")
+    ppp_source = _read_repo_file("accel-pppd", "ppp", "ppp.c")
+    l2tp_source = _read_repo_file("accel-pppd", "ctrl", "l2tp", "l2tp.c")
+
+    assert "int triton_close_fd(int fd, const char *where);" in triton_header
+    assert "int __export triton_close_fd(int fd, const char *where)" in triton_source
+    assert "md_is_internal_fd(fd) || timer_is_internal_fd(fd)" in triton_source
+    assert "triton: refusing to close internal fd=%d at %s" in triton_source
+    assert "md: refusing to close internal epoll fd" not in md_source
+    assert "timer: refusing to close internal epoll fd" not in timer_source
+    assert 'ppp_close_fd(&ppp->fd, "ppp:destroy-channel-pppox")' in ppp_source
+    assert 'triton_close_fd(fd, "ppp:unit-cache-trim")' in ppp_source
+    assert 'l2tp_close_data_fd(&sess->ppp.fd, "l2tp:session-destroy")' in l2tp_source
+    assert 'l2tp_close_data_fd(&sess->ppp.fd, "l2tp:session-start-error")' in l2tp_source
+    assert 'triton_close_fd(fd, "l2tp:module-probe")' in l2tp_source

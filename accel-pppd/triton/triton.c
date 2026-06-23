@@ -920,6 +920,22 @@ void __export triton_guard_internal_fd(int fd, const char *where)
 	_exit(-1);
 }
 
+int __export triton_close_fd(int fd, const char *where)
+{
+	if (fd < 0)
+		return 0;
+
+	if (md_is_internal_fd(fd) || timer_is_internal_fd(fd)) {
+		triton_fatal_log(__FILE__, __LINE__,
+			"triton: refusing to close internal fd=%d at %s",
+			fd, where ? where : "unknown");
+		errno = EBADF;
+		return -1;
+	}
+
+	return close(fd);
+}
+
 void __export triton_terminate()
 {
 	struct _triton_context_t *ctx;
