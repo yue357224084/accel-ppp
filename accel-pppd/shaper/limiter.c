@@ -21,6 +21,8 @@
 #include "tc_core.h"
 #include "libnetlink.h"
 
+extern int triton_close_fd(int fd, const char *where);
+
 static int qdisc_tbf(struct qdisc_opt *qopt, struct nlmsghdr *n)
 {
 	struct tc_tbf_qopt opt;
@@ -644,7 +646,7 @@ int init_ifb(const char *name)
 
 	if (ioctl(sock_fd, SIOCGIFINDEX, &ifr)) {
 		log_emerg("shaper: ioctl(SIOCGIFINDEX): %s\n", strerror(errno));
-		close(sock_fd);
+		triton_close_fd(sock_fd, "shaper:init_ifb:SIOCGIFINDEX");
 		return -1;
 	}
 
@@ -654,13 +656,13 @@ int init_ifb(const char *name)
 
 	if (ioctl(sock_fd, SIOCSIFFLAGS, &ifr)) {
 		log_emerg("shaper: ioctl(SIOCSIFINDEX): %s\n", strerror(errno));
-		close(sock_fd);
+		triton_close_fd(sock_fd, "shaper:init_ifb:SIOCSIFFLAGS");
 		return -1;
 	}
 
 	if (rtnl_open(&rth, 0)) {
 		log_emerg("shaper: cannot open rtnetlink\n");
-		close(sock_fd);
+		triton_close_fd(sock_fd, "shaper:init_ifb:rtnl_open");
 		return -1;
 	}
 
@@ -693,7 +695,7 @@ int init_ifb(const char *name)
 
 out:
 	rtnl_close(&rth);
-	close(sock_fd);
+	triton_close_fd(sock_fd, "shaper:init_ifb:cleanup");
 
 	return r;
 }

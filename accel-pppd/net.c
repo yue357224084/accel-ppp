@@ -19,6 +19,8 @@
 #include "ap_net.h"
 #include "memdebug.h"
 
+extern int triton_close_fd(int fd, const char *where);
+
 #ifndef HAVE_SETNS
 #ifdef SYS_setns
 int setns(int fd, int nstype)
@@ -293,9 +295,9 @@ static void def_release(struct ap_net *d)
 
 	log_debug("close ns %s\n", n->net.name);
 
-	close(n->sock);
-	close(n->sock6);
-	close(n->ns_fd);
+	triton_close_fd(n->sock, "net:release_ns:sock");
+	triton_close_fd(n->sock6, "net:release_ns:sock6");
+	triton_close_fd(n->ns_fd, "net:release_ns:ns_fd");
 
 	if (n->rth) {
 		rtnl_close(n->rth);
@@ -366,7 +368,12 @@ static struct ap_net *alloc_net(const char *name)
 	n->sock = socket(AF_INET, SOCK_DGRAM, 0);
 	n->sock6 = socket(AF_INET6, SOCK_DGRAM, 0);
 	n->rth = _malloc(sizeof(*n->rth));
-	rtnl_open(n->rth, 0);
+	if (rtnl_open(n->rth, 0)) {
+		log_error("net: failed to open rtnetlink for namespace %s\n", name ? name : "default");
+		_free(n->rth);
+		n->rth = NULL;
+		// Continue without rtnetlink support
+	}
 
 #ifdef SYS_setns
 	n->ns_fd = ns_fd;

@@ -28,13 +28,15 @@
 
 #define __export __attribute__((visibility("default")))
 
+extern int triton_close_fd(int fd, const char *where);
+
 extern int conf_nl_rcvbuf;
 extern int conf_nl_sndbuf;
 
 void __export rtnl_close(struct rtnl_handle *rth)
 {
 	if (rth->fd >= 0) {
-		close(rth->fd);
+		triton_close_fd(rth->fd, "libnetlink:rtnl_close");
 		rth->fd = -1;
 	}
 }
@@ -64,12 +66,16 @@ int __export rtnl_open_byproto(struct rtnl_handle *rth, unsigned subscriptions,
 	if (conf_nl_sndbuf <= 0) {
 		if (setsockopt(rth->fd,SOL_SOCKET,SO_SNDBUF,&sndbuf,sizeof(sndbuf)) < 0) {
 			log_debug("libnetlink: ""SO_SNDBUF: %s\n", strerror(errno));
+			triton_close_fd(rth->fd, "libnetlink:rtnl_open:setsockopt_sndbuf_failed");
+			rth->fd = -1;
 			return -1;
 		}
 	}
 
 	if (setsockopt(rth->fd,SOL_SOCKET,SO_RCVBUF,&conf_nl_rcvbuf,sizeof(conf_nl_rcvbuf)) < 0) {
 		log_debug("libnetlink: ""SO_RCVBUF: %s\n", strerror(errno));
+		triton_close_fd(rth->fd, "libnetlink:rtnl_open:setsockopt_rcvbuf_failed");
+		rth->fd = -1;
 		return -1;
 	}
 
@@ -79,19 +85,27 @@ int __export rtnl_open_byproto(struct rtnl_handle *rth, unsigned subscriptions,
 
 	if (bind(rth->fd, (struct sockaddr*)&rth->local, sizeof(rth->local)) < 0) {
 		log_debug("libnetlink: ""Cannot bind netlink socket: %s\n", strerror(errno));
+		triton_close_fd(rth->fd, "libnetlink:rtnl_open:bind_failed");
+		rth->fd = -1;
 		return -1;
 	}
 	addr_len = sizeof(rth->local);
 	if (getsockname(rth->fd, (struct sockaddr*)&rth->local, &addr_len) < 0) {
 		log_debug("libnetlink: ""Cannot getsockname: %s\n", strerror(errno));
+		triton_close_fd(rth->fd, "libnetlink:rtnl_open:getsockname_failed");
+		rth->fd = -1;
 		return -1;
 	}
 	if (addr_len != sizeof(rth->local)) {
 		log_debug("libnetlink: ""Wrong address length %d\n", addr_len);
+		triton_close_fd(rth->fd, "libnetlink:rtnl_open:wrong_addrlen");
+		rth->fd = -1;
 		return -1;
 	}
 	if (rth->local.nl_family != AF_NETLINK) {
 		log_debug("libnetlink: ""Wrong address family %d\n", rth->local.nl_family);
+		triton_close_fd(rth->fd, "libnetlink:rtnl_open:wrong_family");
+		rth->fd = -1;
 		return -1;
 	}
 	rth->seq = time(NULL);

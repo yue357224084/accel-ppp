@@ -240,7 +240,7 @@ int md_init(void)
 	epoll_events = malloc(max_events * sizeof(struct epoll_event));
 	if (!epoll_events) {
 		fprintf(stderr,"md:cann't allocate memory\n");
-		close(epoll_fd);
+		triton_close_fd(epoll_fd, "md_init:malloc_failed");
 		epoll_fd = -1;
 		return -1;
 	}

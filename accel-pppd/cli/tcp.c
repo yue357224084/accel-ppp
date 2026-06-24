@@ -18,6 +18,8 @@
 
 #include "cli_p.h"
 
+extern int triton_close_fd(int fd, const char *where);
+
 #define RECV_BUF_SIZE 1024
 
 struct tcp_client_t {
@@ -267,7 +269,7 @@ static int serv_read(struct triton_md_handler_t *h)
 
 		if (fcntl(sock, F_SETFL, O_NONBLOCK)) {
 			log_error("cli: tcp: failed to set nonblocking mode: %s, closing connection...\n", strerror(errno));
-			close(sock);
+			triton_close_fd(sock, "cli:tcp:fcntl_failed");
 			continue;
 		}
 
@@ -341,19 +343,19 @@ static void start_server(const char *host, int port)
   setsockopt(serv_hnd.fd, SOL_SOCKET, SO_REUSEADDR, &serv_hnd.fd, 4);
   if (bind (serv_hnd.fd, (struct sockaddr *) &addr, sizeof (addr)) < 0) {
     log_emerg("cli: tcp: failed to bind socket: %s\n", strerror(errno));
-		close(serv_hnd.fd);
+		triton_close_fd(serv_hnd.fd, "cli:tcp:bind_failed");
     return;
 	}
 
   if (listen (serv_hnd.fd, 1) < 0) {
     log_emerg("cli: tcp: failed to listen socket: %s\n", strerror(errno));
-		close(serv_hnd.fd);
+		triton_close_fd(serv_hnd.fd, "cli:tcp:listen_failed");
     return;
   }
 
 	if (fcntl(serv_hnd.fd, F_SETFL, O_NONBLOCK)) {
     log_emerg("cli: tcp: failed to set nonblocking mode: %s\n", strerror(errno));
-		close(serv_hnd.fd);
+		triton_close_fd(serv_hnd.fd, "cli:tcp:server_fcntl_failed");
     return;
 	}
 

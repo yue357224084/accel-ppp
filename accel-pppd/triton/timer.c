@@ -77,7 +77,7 @@ int timer_init(void)
 	epoll_events = _malloc(max_events * sizeof(struct epoll_event));
 	if (!epoll_events) {
 		fprintf(stderr,"timer: cannot allocate memory\n");
-		close(epoll_fd);
+		triton_close_fd(epoll_fd, "timer_init:malloc_failed");
 		epoll_fd = -1;
 		return -1;
 	}
