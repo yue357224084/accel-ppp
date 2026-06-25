@@ -12,6 +12,9 @@
 #include <sys/uio.h>
 
 #include "log.h"
+
+extern int triton_close_fd(int fd, const char *where);
+
 #include "events.h"
 #include "ppp.h"
 #include "spinlock.h"
@@ -134,13 +137,17 @@ static void *log_thread(void *unused)
 		iov_cnt = 0;
 
 		while (1) {
+			spin_lock(&lf->lock);
+
 			if (lf->new_fd != -1) {
-				close(lf->fd);
+				int old_fd = lf->fd;
 				lf->fd = lf->new_fd;
 				lf->new_fd = -1;
+				spin_unlock(&lf->lock);
+				triton_close_fd(old_fd, "log_file:log_thread:rotate");
+				spin_lock(&lf->lock);
 			}
 
-			spin_lock(&lf->lock);
 			if (list_empty(&lf->msgs)) {
 				if (iov_cnt) {
 					writev(lf->fd, iov, iov_cnt);
@@ -149,10 +156,12 @@ static void *log_thread(void *unused)
 
 				lf->queued = 0;
 				if (lf->need_free) {
+					int fd = lf->fd;
+					int new_fd = lf->new_fd;
 					spin_unlock(&lf->lock);
-					close(lf->fd);
-					if (lf->new_fd != -1)
-						close(lf->new_fd);
+					triton_close_fd(fd, "log_file:log_thread:cleanup_fd");
+					if (new_fd != -1)
+						triton_close_fd(new_fd, "log_file:log_thread:cleanup_new_fd");
 					mempool_free(lf->lpd);
 				} else
 					spin_unlock(&lf->lock);
@@ -362,7 +371,12 @@ static void fail_reopen(void)
 {
 	const char *fname = conf_get_opt("log", "log-fail-file");
 	int old_fd = -1;
- 	int fd = open(fname, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, S_IRUSR | S_IWUSR);
+	int fd;
+
+	if (!fname)
+		return;
+
+	fd = open(fname, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, S_IRUSR | S_IWUSR);
 	if (fd < 0) {
 		log_emerg("log_file: open '%s': %s\n", fname, strerror(errno));
 		return;
@@ -378,14 +392,19 @@ static void fail_reopen(void)
 	spin_unlock(&fail_log_file->lock);
 
 	if (old_fd != -1)
-		close(old_fd);
+		triton_close_fd(old_fd, "log_file:fail_reopen");
 }
 
 static void general_reopen(void)
 {
 	const char *fname = conf_get_opt("log", "log-file");
 	int old_fd = -1;
- 	int fd = open(fname, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, S_IRUSR | S_IWUSR);
+	int fd;
+
+	if (!fname)
+		return;
+
+	fd = open(fname, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, S_IRUSR | S_IWUSR);
 	if (fd < 0) {
 		log_emerg("log_file: open '%s': %s\n", fname, strerror(errno));
 		return;
@@ -401,7 +420,7 @@ static void general_reopen(void)
 	spin_unlock(&log_file->lock);
 
 	if (old_fd != -1)
-		close(old_fd);
+		triton_close_fd(old_fd, "log_file:general_reopen");
 }
 
 static void free_lpd(struct log_file_pd_t *lpd)
@@ -420,9 +439,9 @@ static void free_lpd(struct log_file_pd_t *lpd)
 			log_free_msg(msg);
 		}
 		if (lpd->lf.fd != -1)
-			close(lpd->lf.fd);
+			triton_close_fd(lpd->lf.fd, "log_file:free_lpd:fd");
 		if (lpd->lf.new_fd != -1)
-			close(lpd->lf.new_fd);
+			triton_close_fd(lpd->lf.new_fd, "log_file:free_lpd:new_fd");
 		spin_unlock(&lpd->lf.lock);
 		mempool_free(lpd);
 	}
@@ -710,7 +729,8 @@ static void init(void)
 	if (opt && atoi(opt) > 0)
 		conf_copy = 1;
 
-	log_register_target(&general_target);
+	if (log_file)
+		log_register_target(&general_target);
 
 	if (conf_per_user_dir) {
 		log_register_target(&per_user_target);

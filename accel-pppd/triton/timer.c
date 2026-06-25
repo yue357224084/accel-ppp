@@ -120,6 +120,24 @@ void *timer_thread(void *arg)
 	pthread_sigmask(SIG_BLOCK, &set, NULL);
 
 	while(1) {
+		/* 诊断：epoll_wait 前检查内部 epoll fd 是否仍有效 */
+		int fdflags = fcntl(epoll_fd, F_GETFD);
+		if (fdflags < 0) {
+			int saved_errno = errno;
+			char link_path[64], link_target[256];
+			snprintf(link_path, sizeof(link_path), "/proc/self/fd/%d", epoll_fd);
+			ssize_t ln = readlink(link_path, link_target, sizeof(link_target) - 1);
+			if (ln < 0) {
+				link_target[0] = '?';
+				link_target[1] = '\0';
+			} else {
+				link_target[ln] = '\0';
+			}
+			triton_fatal_log(__FILE__, __LINE__,
+				"timer: pre-epoll_wait check: fcntl(%d, F_GETFD)=%d errno=%d:%s link=%s",
+				epoll_fd, fdflags, saved_errno, strerror(saved_errno), link_target);
+			_exit(-1);
+		}
 		n = epoll_wait(epoll_fd, epoll_events, max_events, -1);
 		if (n < 0) {
 			if (errno == EINTR)

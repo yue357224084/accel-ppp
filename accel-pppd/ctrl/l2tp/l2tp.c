@@ -2358,7 +2358,7 @@ static int l2tp_tunnel_connect(struct l2tp_conn_t *conn)
 			goto err_fd;
 		}
 
-	close(tunnel_fd);
+	triton_close_fd(tunnel_fd, "l2tp:connect_tunnel:success");
 
 	l2tp_stat_move(&l2tp_stat.conn_starting, &l2tp_stat.conn_active);
 	conn->state = STATE_ESTB;
@@ -2366,7 +2366,7 @@ static int l2tp_tunnel_connect(struct l2tp_conn_t *conn)
 	return 0;
 
 err_fd:
-	close(tunnel_fd);
+	triton_close_fd(tunnel_fd, "l2tp:connect_tunnel:error");
 err:
 	return -1;
 }

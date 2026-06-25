@@ -241,7 +241,8 @@ static void shutdown_cb()
 
 static void log_version()
 {
-	log_msg("accel-ppp version %s\n", ACCEL_PPP_VERSION);
+	log_msg("accel-ppp version %s, built %s %s, pid=%d\n",
+		ACCEL_PPP_VERSION, __DATE__, __TIME__, getpid());
 }
 
 enum {

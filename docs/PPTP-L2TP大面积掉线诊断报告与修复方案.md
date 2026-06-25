@@ -2539,3 +2539,221 @@ journalctl -u accel-ppp -f | grep --line-buffered "refusing to close"
 | `D:\yu_work\tmp\accel_extracted\accel-ppp.log` | crash 时段 accel-ppp 业务日志（268MB） |
 | `/var/log/accel-ppp/fatal.log` | fatal 日志（5 条 EBADF 记录） |
 | `/var/log/accel-ppp/core.log` | core 日志（internal epoll fd 创建记录） |
+
+### 9.23 2026-06-25 log_file.c 未保护 close + fd swap race 修复（根因定位与修复）
+
+#### 9.23.1 关键线索：关闭日志就不 crash
+
+用户确认：**老版本 accel-ppp 把日志完全关闭后从未出现过重启问题。** 这直接指向日志代码路径是 crash 根因，而非之前排查的 netlink/L2TP/shaper close 路径。
+
+#### 9.23.2 9.22 部署后仍 crash
+
+9.22（libnetlink.c `rtnl_close` 保护）于 2026-06-24 下午部署后，2026-06-25 凌晨仍出现两次 crash：
+
+| 时间 | fatal 位置 | 失效 fd | 级联 |
+|------|-----------|---------|------|
+| 06-25 00:48:47 | `md.c:289` | 1024 | 21 条（`failed to get interface statistics` → `short write` → `sendto: Bad file descriptor`） |
+| 06-25 02:41:46 | `md.c:289` | 1024 | 0 条（突然死亡） |
+
+`accel-ppp.log` 244MB 中 `refusing to close` **匹配 0 次** — 9.22 的 `triton_close_fd` guard 从未触发，证明 libnetlink 不是根因。
+
+#### 9.23.3 根因发现：log_file.c 的 7 处裸 close() + fd swap race
+
+`accel-pppd/logs/log_file.c` 有 **7 处裸 `close()`**，全部在日志代码热路径上：
+
+| 行 | 代码 | 场景 | 风险 |
+|----|------|------|------|
+| 138 | `close(lf->fd)` | log_thread 日志轮转关旧 fd | **最高 — 无锁 race** |
+| 153 | `close(lf->fd)` | log_thread 会话日志清理 | **高 — UAF 风险** |
+| 154 | `close(lf->new_fd)` | 同上 | 高 |
+| 381 | `close(old_fd)` | fail_reopen 重开失败日志 | 中 |
+| 404 | `close(old_fd)` | general_reopen 重开主日志 | 中 |
+| 423 | `close(lpd->lf.fd)` | free_lpd 释放会话日志 | 中 |
+| 425 | `close(lpd->lf.new_fd)` | 同上 | 中 |
+
+**最关键的 race condition**（log_thread 行 137-141）：
+
+```c
+// 修复前 — fd swap 全部在锁外
+if (lf->new_fd != -1) {        // 无锁读
+    close(lf->fd);             // 无锁 close — 另一个线程可能正在改 lf->fd
+    lf->fd = lf->new_fd;       // 无锁写
+    lf->new_fd = -1;           // 无锁写
+}
+spin_lock(&lf->lock);          // 锁在这里才获取
+```
+
+`general_reopen()` 在另一个线程持锁修改 `lf->fd`，而 `log_thread()` 在**无锁**状态下读 `lf->fd` 并 close。在高频日志写入时（每秒数千条），race 触发窗口很大。
+
+**与用户观察完全吻合**：关闭日志 → 没有 log_thread → 没有 race → 不 crash。
+
+#### 9.23.4 修复内容（5 个文件，72 行增，15 行删）
+
+**log_file.c — 核心修复（44 行改动）**
+
+1. **7 处 `close()` → `triton_close_fd`**：所有日志 fd 关闭路径纳入 guard 保护
+2. **fd swap race 修复**：整个 fd swap 移入 spinlock 内，close 在锁外执行（`old_fd` 已存局部变量）
+3. **cleanup UAF 防护**：`lf->fd`/`lf->new_fd` 在持锁时保存到局部变量，解锁后才 close
+4. **`fail_reopen`/`general_reopen` 加 `if (!fname) return;`**：防止 `open(NULL, ...)`（采纳自官方 5fc07183）
+5. **`init()` 加 `if (log_file)` 条件注册**：防止 `log_file == NULL` 时 `spin_lock(&NULL->lock)` segfault（采纳自官方 5fc07183）
+
+log_thread fd swap 修复对比：
+
+```c
+// 修复后 — fd swap 在锁内，消除 race
+spin_lock(&lf->lock);          // 先获取锁
+if (lf->new_fd != -1) {
+    int old_fd = lf->fd;       // 锁内读
+    lf->fd = lf->new_fd;       // 锁内写
+    lf->new_fd = -1;           // 锁内写
+    spin_unlock(&lf->lock);
+    triton_close_fd(old_fd, "log_file:log_thread:rotate");  // 锁外 close（安全）
+    spin_lock(&lf->lock);      // 重新获取
+}
+```
+
+cleanup 路径 UAF 防护：
+
+```c
+// 修复后 — 持锁时保存到局部变量
+if (lf->need_free) {
+    int fd = lf->fd;           // 持锁保存
+    int new_fd = lf->new_fd;   // 持锁保存
+    spin_unlock(&lf->lock);
+    triton_close_fd(fd, "log_file:log_thread:cleanup_fd");       // close 局部变量
+    if (new_fd != -1)
+        triton_close_fd(new_fd, "log_file:log_thread:cleanup_new_fd");
+    mempool_free(lf->lpd);     // 先 close 后 free
+}
+```
+
+**l2tp.c — 2 处 close 保护**
+
+```c
+// 行 2361（成功路径）
+triton_close_fd(tunnel_fd, "l2tp:connect_tunnel:success");
+// 行 2369（错误路径）
+triton_close_fd(tunnel_fd, "l2tp:connect_tunnel:error");
+```
+
+**md.c / timer.c — fcntl 诊断补丁（安全网）**
+
+在 `epoll_wait` 前用 `fcntl(F_GETFD)` 检查内部 epoll fd 有效性，失效时输出 fd 状态：
+
+```c
+int fdflags = fcntl(epoll_fd, F_GETFD);
+if (fdflags < 0) {
+    int saved_errno = errno;  // 立即保存，防止被后续 syscall 覆盖
+    char link_path[64], link_target[256];
+    snprintf(link_path, sizeof(link_path), "/proc/self/fd/%d", epoll_fd);
+    ssize_t ln = readlink(link_path, link_target, sizeof(link_target) - 1);
+    if (ln < 0) { link_target[0] = '?'; link_target[1] = '\0'; }
+    else { link_target[ln] = '\0'; }
+    triton_fatal_log(__FILE__, __LINE__,
+        "md: pre-epoll_wait check: fcntl(%d, F_GETFD)=%d errno=%d:%s link=%s",
+        epoll_fd, fdflags, saved_errno, strerror(saved_errno), link_target);
+    _exit(-1);
+}
+```
+
+下次 crash 时可区分三种情况：
+- `link=?` → fd 1024 已不存在（被 close）
+- `link=socket:[...]` → fd 1024 被 dup2 替换
+- fcntl 通过但 epoll_wait 返回 EBADF → 内核 epoll 结构损坏
+
+**main.c — 版本/构建时间/PID 日志**
+
+```c
+log_msg("accel-ppp version %s, built %s %s, pid=%d\n",
+    ACCEL_PPP_VERSION, __DATE__, __TIME__, getpid());
+```
+
+#### 9.23.5 代码审核结论
+
+**审核通过，无 P0/P1 逻辑问题。**
+
+| 维度 | 评估 |
+|------|------|
+| 正确性 | ✅ race condition 修复正确（fd swap 在锁内）；UAF 防护正确（局部变量持锁保存）；7+2 处 close 全部保护 |
+| 安全性 | ✅ 不引入新风险；guard 只阻止内部 fd 被关 |
+| 完整性 | ✅ log_file.c 无残留裸 close（grep 确认）；l2tp.c tunnel_fd 路径已保护 |
+| errno 准确性 | ✅ `saved_errno` 在 fcntl 失败后立即保存，不被 snprintf/readlink 覆盖 |
+| 官方修复采纳 | ✅ `if (!fname) return;` + `if (log_file)` 条件注册（来自 official 5fc07183） |
+| 缩进规范 | ✅ `git diff --check` 通过（exit 0） |
+| 构建 | ⚠️ 需 Linux 编译验证 extern 符号链接 |
+
+审核中发现并修复的问题：
+- P2：md.c/timer.c 的 `errno` 被 `snprintf`/`readlink` 覆盖 → 加 `saved_errno`
+- P2：l2tp.c 行 2361/2369 两处裸 `close(tunnel_fd)` → 包入 `triton_close_fd`
+- P2：log_file.c 行 374/402 space-before-tab → 修正为 tab
+
+#### 9.23.6 部署状态与验证
+
+**关键问题：9.22 部署的二进制不包含 9.23 修复。** 06-25 crash 的 fatal 仍在 `md.c:289`（旧行号），而本地加了 fcntl 检查后行号变为 ~306。需重新编译部署当前代码。
+
+**部署前必须验证二进制包含新代码**：
+
+```bash
+# 确认二进制包含 9.23 代码
+strings /usr/sbin/accel-pppd | grep "pre-epoll_wait"    # fcntl 诊断
+strings /usr/sbin/accel-pppd | grep "built"             # 版本日志
+strings /usr/sbin/accel-pppd | grep "log_file:log_thread:rotate"  # log_file 保护
+# 如果无输出 → 二进制不是当前源码编的，需重新编译
+```
+
+**部署后验证**：
+
+```bash
+# 1. 编译
+cd /root/accel-ppp/accel-ppp
+mkdir -p build && cd build
+cmake -DSHAPER=TRUE -DRADIUS=TRUE -DLUA=TRUE ..
+make -j$(nproc) 2>&1 | grep -E 'error|undefined'
+nm build/accel-pppd | grep triton_close_fd
+
+# 2. 部署
+cp accel-pppd /usr/sbin/accel-pppd
+systemctl restart accel-ppp
+
+# 3. 确认版本日志
+journalctl -u accel-ppp -n 10 | grep 'version.*built'
+
+# 4. 高峰期监控
+journalctl -u accel-ppp -f | grep --line-buffered 'refusing to close\|fatal:\|pre-epoll_wait'
+```
+
+**判读矩阵**：
+
+| 场景 | 日志特征 | crash | 结论 |
+|------|---------|-------|------|
+| A | `refusing to close at log_file:log_thread:rotate` | 不 crash | ✅ 根因确认，log_file race 是根因 |
+| B | 无 refusal，无 crash | 不 crash | ✅ 修复有效（可能压力未达阈值） |
+| C | 无 refusal，仍 crash | crash | ❌ 需看 `pre-epoll_wait` 诊断结果 |
+| D | `pre-epoll_wait: link=?` | crash | fd 1024 被某条未保护路径 close |
+| E | `pre-epoll_wait: link=socket:[...]` | crash | fd 1024 被 dup2 替换 |
+| F | fcntl 通过但 epoll_wait EBADF | crash | 内核 epoll 结构损坏 |
+
+#### 9.23.7 官方修复交叉参考
+
+| 官方提交 | 内容 | 采纳状态 |
+|---------|------|---------|
+| `5fc07183` (PR #319) | `general_reopen` 加 `if (!fname) return;`；`init` 加 `if (log_file)` 条件注册 | ✅ 已采纳 |
+| `2fd4bfe3` (PR #323) | `iputils.c` VRF 路径 rtnetlink handle 泄露修复 | ⚠️ 未采纳（当前部署不用 VRF，建议后续 cherry-pick） |
+
+#### 9.23.8 本轮修复的边界
+
+本轮修复解决的是：
+
+1. `log_file.c` 的 7 处裸 `close()` 和 fd swap race condition（**最可能根因**——用户确认关日志就不 crash）；
+2. `l2tp.c` 的 2 处 tunnel_fd 裸 `close()`（防御加固）；
+3. `md.c`/`timer.c` 的 fcntl 诊断补丁（安全网，区分 fd 被 close vs 内核损坏）；
+4. `main.c` 的版本/构建时间/PID 日志（运维追踪）；
+5. 采纳官方 5fc07183 的 NULL 检查和条件注册。
+
+本轮**没有**试图解决的：
+
+1. `rth->fd` / `lf->fd` 变成 1024 的确切内存级机制——需部署后通过 refusal 日志或 fcntl 诊断确认；
+2. `ifcfg.c`、`backup_file.c`、`pptp.c`、`triton/log.c` 的低风险未保护 close（共约 10 处，可后续补）；
+3. `iputils.c` VRF 路径 rtnetlink handle 泄露（官方 2fd4bfe3，建议后续 cherry-pick）；
+4. 3proxy segfault 的独立修复；
+5. 公网入口限速和 L2TP 控制面参数调整（见第一部分第五章）。
