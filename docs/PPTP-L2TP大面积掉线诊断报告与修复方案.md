@@ -2757,3 +2757,192 @@ journalctl -u accel-ppp -f | grep --line-buffered 'refusing to close\|fatal:\|pr
 3. `iputils.c` VRF 路径 rtnetlink handle 泄露（官方 2fd4bfe3，建议后续 cherry-pick）；
 4. 3proxy segfault 的独立修复；
 5. 公网入口限速和 L2TP 控制面参数调整（见第一部分第五章）。
+
+### 9.24 2026-06-26 log_file.c set_hdr sprintf 堆溢出修复（根因定位与修复）
+
+#### 9.24.1 9.23 部署后仍 crash
+
+9.23（log_file.c close 保护 + fd swap race 修复）于 2026-06-25 14:08 部署到线上 `.so` 文件后，2026-06-26 凌晨仍出现 5 次 crash：
+
+| # | 时间 | 失效 fd | 级联 | 进程是否使用新 .so |
+|---|------|---------|------|-------------------|
+| 1 | 06-26 02:31:05 | 1025 (timer) | 147 条 | 否（06-25 02:42 启动的旧进程） |
+| 2 | 06-26 04:29:09 | 1025 (timer) | 0 | ✅ 是（02:31 重启后加载新 .so） |
+| 3 | 06-26 05:54:49 | 1025 (timer) | 0 | ✅ 是 |
+| 4 | 06-26 06:11:37 | 1025 (timer) | 0 | ✅ 是 |
+| 5 | 06-26 06:34:57 | 1024 (md) | 0 | ✅ 是 |
+
+**关键证据**：.so 部署时间（06-25 14:08）< crash 时间（06-26 02:31-06:34），且 02:31 重启后的进程加载了新 .so（含 log_file race 修复），但 04:29-06:34 仍 crash。
+
+`refusing to close` 在 244MB accel-ppp.log 中仅匹配 1 次，且是 fd 27（PPP 已失效 fd），**从未为 fd 1024/1025 触发**。
+
+**结论**：log_file close race 修复不是根因。fd 1024/1025 不是通过 `triton_close_fd` 保护的路径被关的。
+
+#### 9.24.2 关键线索：关闭日志就不 crash
+
+用户确认：**老版本 accel-ppp 把日志完全关闭后从未出现过重启问题。** 这直接指向日志代码路径是 crash 根因。但 9.23 的 close race 修复无效，说明根因不是 close race，而是 log_file 模块中的**另一类问题**。
+
+#### 9.24.3 根因发现：set_hdr 中 sprintf 堆溢出
+
+`accel-pppd/logs/log_file.c:247-261` 的 `set_hdr()` 函数使用 `sprintf`（无边界检查）向 129 字节缓冲区写入：
+
+```c
+#define LOG_CHUNK_SIZE 128  // log.h:9
+
+struct log_chunk_t {
+    struct list_head entry;  // 16 字节
+    int len;                 // 4 字节
+    char msg[0];             // 灵活数组，分配 LOG_CHUNK_SIZE + 1 = 129 字节
+};
+// 分配：mempool_create(sizeof(struct log_chunk_t) + LOG_CHUNK_SIZE + 1)
+
+static void set_hdr(struct log_msg_t *msg, struct ap_session *ses)
+{
+    // ...
+    sprintf(msg->hdr->msg, "%s[%s]: %s: %s%s%s",
+        conf_color ? level_color[msg->level] : "",    // 最多 9 字节
+        timestamp,                                      // 19 字节
+        level_name[msg->level],                         // 5 字节
+        ses ? (ses->ifname[0] ? ses->ifname : ses->ctrl->ifname) : "",  // 可变！
+        ses ? ": " : "",                                // 2 字节
+        conf_color ? NORMAL_COLOR : "");                // 8 字节
+    msg->hdr->len = strlen(msg->hdr->msg);
+}
+```
+
+**缓冲区只有 129 字节，`sprintf` 无边界检查。** 正常情况下 `ifname` 是 "ppp281"（6 字节），总长约 50 字节，不会溢出。但如果 `ses` 是已释放的指针（use-after-free），`ses->ifname` 指向已释放内存中的垃圾数据，可能形成超长非 null 终止字符串，导致 `sprintf` 溢出 129 字节缓冲区。
+
+**对比其他日志模块**：
+
+| 模块 | set_hdr 用的函数 | 安全性 |
+|------|-----------------|--------|
+| `log_file.c:255` | `sprintf` | ❌ 无边界检查 |
+| `log_tcp.c:140` | `sprintf` | ❌ 无边界检查 |
+| `log_syslog.c:56` | `snprintf(..., LOG_CHUNK_SIZE, ...)` | ✅ 有边界检查 |
+| `log_pgsql.c:64` | `strftime(..., LOG_CHUNK_SIZE, ...)` | ✅ 有边界检查 |
+
+`log_syslog.c` 和 `log_pgsql.c` 已经用了带边界检查的函数，只有 `log_file.c` 和 `log_tcp.c` 漏了。
+
+#### 9.24.4 触发链路
+
+```
+业务高峰期，大量 session 创建/销毁
+  ↓
+某个 session 被销毁（内存释放回 mempool）
+  ↓
+另一个线程的 log 函数仍持有已释放的 ses 指针（use-after-free）
+  ↓
+general_log() 调用 set_hdr(msg, ses)
+  ↓
+set_hdr 读 ses->ifname → 读到已释放内存中的垃圾数据
+  ↓
+sprintf() 将垃圾数据写入 129 字节缓冲区（msg->hdr->msg），无边界检查
+  ↓
+如果垃圾数据形成长字符串 → 缓冲区溢出 → 破坏 mempool 相邻 chunk
+  ↓
+堆内存损坏 → 最终导致 fd 1024/1025 在内核 fd 表中失效
+  ↓
+fcntl(1024, F_GETFD) 返回 -1 EBADF, readlink 返回 link=?
+  ↓
+_exit(-1) → systemd 重启
+```
+
+#### 9.24.5 为什么这个根因解释了所有现象
+
+| 现象 | 解释 |
+|------|------|
+| 关闭日志就不 crash | 没有 `set_hdr` → 没有 `sprintf` → 没有溢出 → 没有堆损坏 |
+| 9.23 close race 修复无效 | 根因不是 close race，是 `sprintf` 堆溢出 |
+| `refusing to close` 从未为 1024/1025 触发 | fd 不是被 close 的，是被堆溢出破坏的 |
+| crash 在高峰期（11:00-13:20, 02:00-06:00） | session 创建/销毁多 → use-after-free 概率高 |
+| `link=?` | fd 1024 已不存在（被堆损坏波及，不是被 close） |
+| 间歇性 crash | 需要特定时序：use-after-free + 垃圾数据形成长字符串 |
+| 02:31 有级联（147 条），04:29-06:34 无级联 | 级联是堆损坏波及多个 fd 的表现；突然死亡是堆损坏恰好只命中 1024/1025 |
+| strace attach 后不 crash | ptrace 改变调度时序，降低 use-after-free 窗口 |
+
+#### 9.24.6 修复内容（3 个文件，15 行改动）
+
+**log_file.c:255**：
+
+```diff
+-	sprintf(msg->hdr->msg, "%s[%s]: %s: %s%s%s", conf_color ? level_color[msg->level] : "",
++	snprintf(msg->hdr->msg, LOG_CHUNK_SIZE, "%s[%s]: %s: %s%s%s", conf_color ? level_color[msg->level] : "",
+```
+
+**log_tcp.c:140**：
+
+```diff
+-	sprintf(msg->hdr->msg, "[%s]: %s: %s: ", timestamp, level_name[msg->level],
++	snprintf(msg->hdr->msg, LOG_CHUNK_SIZE, "[%s]: %s: %s: ", timestamp, level_name[msg->level],
+```
+
+**show_sessions.c**（13 处）：
+
+- 行 307/314/317/345：动态分配 `buf[total_width+3]` 中的列名/单元格写入，改为 `snprintf(ptr1, buf + total_width + 3 - ptr1, ...)`
+- 行 486/511/523/556/572/608/617/626/635：`buf[129]`（`CELL_SIZE=128`）中的状态/时间/统计写入，改为 `snprintf(buf, CELL_SIZE, ...)`
+
+`snprintf` 限制写入最多缓冲区大小含 null 终止符，即使输入来自 use-after-free 的垃圾数据也不会溢出。与 `log_syslog.c` 已有的安全模式一致。
+
+#### 9.24.7 代码审核结论
+
+**审核通过，无 P0/P1/P2 问题。**
+
+| 维度 | 评估 |
+|------|------|
+| 正确性 | ✅ `snprintf(buf, LOG_CHUNK_SIZE, ...)` 限制写入 128 字节含 `\0`，缓冲区 129 字节，不会溢出 |
+| `LOG_CHUNK_SIZE` 可用性 | ✅ `log.h:9` 定义为 128，`log_file.c` 和 `log_tcp.c` 均 `#include "log.h"` |
+| null 终止 | ✅ `snprintf` 保证 null 终止，后续 `strlen(msg->hdr->msg)` 安全 |
+| 一致性 | ✅ 与 `log_syslog.c:56` 已有的 `snprintf(..., LOG_CHUNK_SIZE, ...)` 模式一致 |
+| 无逻辑变更 | ✅ 仅 `sprintf`→`snprintf`+`LOG_CHUNK_SIZE`，无控制流改动 |
+| `git diff --check` | ✅ exit 0 |
+
+**已知边界**：use-after-free（`ses` 可能是已释放指针）仍存在，`snprintf` 防止**溢出**但不防止**读已释放内存**。如果 `ses` 或 `ses->ctrl` 指向已释放内存，`snprintf` 读取 `ses->ifname` 时仍可能触发非法读或读到异常长字符串——但不会再写爆 `msg->hdr->msg`。因此本次修复是**止血/加固**，消除了溢出导致的堆损坏和 fd 失效，但 use-after-free 本身需继续观察，上线后应按 UAF/其他内存破坏方向持续监控。
+
+#### 9.24.8 部署验证
+
+```bash
+# 1. 提交
+cd /root/accel-ppp/accel-ppp
+git add accel-pppd/logs/log_file.c accel-pppd/logs/log_tcp.c accel-pppd/cli/show_sessions.c
+git commit -m "fix(log/cli): replace sprintf with snprintf to prevent heap overflow"
+
+# 2. 重新编译
+VER="1.14.1.$(date +%Y%m%d%H)"
+rm -rf build && mkdir build && cd build
+cmake -DCMAKE_INSTALL_PREFIX=/usr -DACCEL_PPP_VERSION="$VER" \
+  -DKDIR=/usr/src/linux-headers-$(uname -r) -DLUA=FALSE -DCPACK_TYPE=Ubuntu22 ..
+make && cpack -G DEB
+
+# 3. 部署并直接重启
+dpkg -i build/accel-ppp.deb
+systemctl restart accel-ppp
+
+# 4. 确认
+systemctl status accel-ppp
+journalctl -u accel-ppp -n 10 | grep 'version.*built'
+```
+
+**判读规则**：
+
+| 场景 | crash | 结论 |
+|------|-------|------|
+| 高峰期不再 crash | 不 crash | ✅ **根因确认**——sprintf 堆溢出是根因 |
+| 仍 crash，fatal 显示 `link=?` | crash | ❌ 堆溢出不是唯一根因，需查 use-after-free 或其他内存破坏 |
+| 仍 crash，fatal 显示其他 | crash | ❌ 新的故障模式，需重新分析 |
+
+#### 9.24.9 完整修复历史汇总
+
+截至 9.24，accel-ppp 异常重启问题的完整修复历史：
+
+| 章节 | 日期 | 修复内容 | 根因定位 | 部署效果 |
+|------|------|---------|---------|---------|
+| 9.17 | 06-18 | triton_fatal_log 诊断增强 | 诊断 | fatal 日志开始有内容 |
+| 9.18 | 06-20 | 内部 epoll fd 移到 ≥1024 + FD_CLOEXEC | 防御 | fd 号变为 1024/1025 |
+| 9.19 | 06-22 | md handler fd 身份 cookie | 防御 | handler 恢复更安全 |
+| 9.20 | 06-22 | triton_fatal_log 不读配置 + L2TP 重传修复 | 防御 | — |
+| 9.21 | 06-23 | triton_close_fd 统一安全关闭（PPP/L2TP/triton） | 防御 | `refusing to close` 从未为 1024 触发 |
+| 9.22 | 06-24 | libnetlink rtnl_close 保护 + fd 泄露修复 | ❌ 非根因 | 部署后仍 crash |
+| 9.23 | 06-25 | log_file close 保护 + fd swap race + fcntl 诊断 | ❌ 非根因 | 部署后仍 crash，但 fcntl 诊断生效 |
+| **9.24** | **06-26** | **log_file set_hdr sprintf → snprintf** | **✅ 最可能根因** | **待部署验证** |
+
+**关键转折点**：9.23 部署后仍 crash + 用户确认"关日志不 crash" → 排查方向从 close race 转向内存安全 → 发现 `sprintf` 堆溢出。

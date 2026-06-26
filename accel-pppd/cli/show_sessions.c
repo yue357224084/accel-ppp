@@ -304,17 +304,17 @@ static int show_ses_exec(const char *cmd, char * const *f, int f_cnt, void *cli)
 			ptr2 = ptr1;
 			memset(ptr1, ' ', col->width/2 - n/2 + 1);
 			ptr1 += col->width/2 - n/2 + 1;
-			sprintf(ptr1, "%s", col->column->name);
+			snprintf(ptr1, buf + total_width + 3 - ptr1, "%s", col->column->name);
 			ptr1 = strchr(ptr1, 0);
 			memset(ptr1, ' ', col->width + 2 - (ptr1 - ptr2));
 			ptr1 += col->width + 2 - (ptr1 - ptr2);
 			*ptr1 = '|';
 			ptr1++;
 		} else if (col->width > n) {
-			sprintf(ptr1, " %s  |", col->column->name);
+			snprintf(ptr1, buf + total_width + 3 - ptr1, " %s  |", col->column->name);
 			ptr1 = strchr(ptr1, 0);
 		} else {
-			sprintf(ptr1, " %s |", col->column->name);
+			snprintf(ptr1, buf + total_width + 3 - ptr1, " %s |", col->column->name);
 			ptr1 = strchr(ptr1, 0);
 		}
 	}
@@ -342,7 +342,7 @@ static int show_ses_exec(const char *cmd, char * const *f, int f_cnt, void *cli)
 			if (cell->col->hidden)
 				continue;
 			ptr2 = ptr1;
-			sprintf(ptr1, " %s ", cell->buf);
+			snprintf(ptr1, buf + total_width + 3 - ptr1, " %s ", cell->buf);
 			ptr1 = strchr(ptr1, 0);
 			n = ptr1 - ptr2;
 			if (n - 2 < cell->col->width) {
@@ -483,7 +483,7 @@ static void print_state(struct ap_session *ses, char *buf)
 		default:
 			state = "unk";
 	}
-	sprintf(buf, "%s", state);
+	snprintf(buf, CELL_SIZE, "%s", state);
 }
 
 static void print_uptime(struct ap_session *ses, char *buf)
@@ -508,7 +508,7 @@ static void print_uptime(struct ap_session *ses, char *buf)
 	else
 		snprintf(time_str, sizeof(time_str), "%02i:%02i:%02i", hour, min, sec);
 
-	sprintf(buf, "%s", time_str);
+	snprintf(buf, CELL_SIZE, "%s", time_str);
 }
 
 static void print_uptime_raw(struct ap_session *ses, char *buf)
@@ -520,7 +520,7 @@ static void print_uptime_raw(struct ap_session *ses, char *buf)
 	else
 		uptime = _time() - ses->start_time;
 
-	sprintf(buf, "%lu", (unsigned long)uptime);
+	snprintf(buf, CELL_SIZE, "%lu", (unsigned long)uptime);
 }
 
 static void print_calling_sid(struct ap_session *ses, char *buf)
@@ -553,7 +553,7 @@ static void format_bytes(char *buf, unsigned long long bytes)
 	double d;
 
 	if (bytes < 1024) {
-		sprintf(buf, "%u B", (unsigned)bytes);
+		snprintf(buf, CELL_SIZE, "%u B", (unsigned)bytes);
 		return;
 	}
 
@@ -569,7 +569,7 @@ static void format_bytes(char *buf, unsigned long long bytes)
 	}
 
 	d = (double)bytes/m;
-	sprintf(buf, "%.1f %s", d, suffix);
+	snprintf(buf, CELL_SIZE, "%.1f %s", d, suffix);
 }
 
 static void get_stats(struct ap_session *ses) {
@@ -605,7 +605,7 @@ static void print_rx_bytes_raw(struct ap_session *ses, char *buf)
 		get_stats(ses);
 		stats_set = 1;
 	}
-	sprintf(buf, "%llu", stats.rx_bytes);
+	snprintf(buf, CELL_SIZE, "%llu", stats.rx_bytes);
 }
 
 static void print_tx_bytes_raw(struct ap_session *ses, char *buf)
@@ -614,7 +614,7 @@ static void print_tx_bytes_raw(struct ap_session *ses, char *buf)
 		get_stats(ses);
 		stats_set = 1;
 	}
-	sprintf(buf, "%llu", stats.tx_bytes);
+	snprintf(buf, CELL_SIZE, "%llu", stats.tx_bytes);
 }
 
 static void print_rx_pkts(struct ap_session *ses, char *buf)
@@ -623,7 +623,7 @@ static void print_rx_pkts(struct ap_session *ses, char *buf)
 		get_stats(ses);
 		stats_set = 1;
 	}
-	sprintf(buf, "%llu", stats.rx_packets);
+	snprintf(buf, CELL_SIZE, "%llu", stats.rx_packets);
 }
 
 static void print_tx_pkts(struct ap_session *ses, char *buf)
@@ -632,7 +632,7 @@ static void print_tx_pkts(struct ap_session *ses, char *buf)
 		get_stats(ses);
 		stats_set = 1;
 	}
-	sprintf(buf, "%llu", stats.tx_packets);
+	snprintf(buf, CELL_SIZE, "%llu", stats.tx_packets);
 }
 
 static void print_inbound_if(struct ap_session *ses, char *buf)
