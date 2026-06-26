@@ -18,6 +18,9 @@
 #include "pptp_prot.h"
 #include "triton.h"
 #include "log.h"
+
+extern int triton_close_fd(int fd, const char *where);
+
 #include "ppp.h"
 #include "mempool.h"
 #include "iprange.h"
@@ -380,7 +383,7 @@ static int pptp_out_call_rqst(struct pptp_conn_t *conn)
 
 	if (bind(pptp_sock, (struct sockaddr*)&src_addr, sizeof(src_addr))) {
 		log_ppp_error("failed to bind PPTP socket (%s)\n", strerror(errno));
-		close(pptp_sock);
+		triton_close_fd(pptp_sock, "pptp:out_call:error");
 		return -1;
 	}
 	addrlen = sizeof(src_addr);
@@ -388,7 +391,7 @@ static int pptp_out_call_rqst(struct pptp_conn_t *conn)
 
 	if (connect(pptp_sock, (struct sockaddr*)&dst_addr, sizeof(dst_addr))) {
 		log_ppp_error("failed to connect PPTP socket (%s)\n", strerror(errno));
-		close(pptp_sock);
+		triton_close_fd(pptp_sock, "pptp:out_call:error");
 		return -1;
 	}
 
@@ -403,7 +406,7 @@ static int pptp_out_call_rqst(struct pptp_conn_t *conn)
 	triton_event_fire(EV_CTRL_STARTED, &conn->ppp.ses);
 
 	if (establish_ppp(&conn->ppp)) {
-		close(pptp_sock);
+		triton_close_fd(pptp_sock, "pptp:out_call:error");
 		//if (send_pptp_stop_ctrl_conn_rqst(conn, 0, 0))
 		conn->state = STATE_FIN;
 		return -1;
@@ -695,22 +698,22 @@ static int pptp_connect(struct triton_md_handler_t *h)
 		}
 
 		if (ap_shutdown) {
-			close(sock);
+			triton_close_fd(sock, "pptp:accept:reject");
 			continue;
 		}
 
 		if (conf_max_starting && ap_session_stat_starting() >= conf_max_starting) {
-			close(sock);
+			triton_close_fd(sock, "pptp:accept:reject");
 			continue;
 		}
 
 		if (conf_max_sessions && ap_session_stat_active() + ap_session_stat_starting() >= conf_max_sessions) {
-			close(sock);
+			triton_close_fd(sock, "pptp:accept:reject");
 			continue;
 		}
 
 		if (triton_module_loaded("connlimit") && connlimit_check(cl_key_from_ipv4(addr.sin_addr.s_addr))) {
-			close(sock);
+			triton_close_fd(sock, "pptp:accept:reject");
 			continue;
 		}
 
@@ -718,13 +721,13 @@ static int pptp_connect(struct triton_md_handler_t *h)
 
 		if (iprange_client_check(addr.sin_addr.s_addr)) {
 			log_warn("pptp: IP is out of client-ip-range, droping connection...\n");
-			close(sock);
+			triton_close_fd(sock, "pptp:accept:reject");
 			continue;
 		}
 
 		if (fcntl(sock, F_SETFL, O_NONBLOCK)) {
 			log_error("pptp: failed to set nonblocking mode: %s, closing connection...\n", strerror(errno));
-			close(sock);
+			triton_close_fd(sock, "pptp:accept:reject");
 			continue;
 		}
 
@@ -875,7 +878,7 @@ static void pptp_init(void)
 
 	fd = socket(AF_PPPOX, SOCK_STREAM, PX_PROTO_PPTP);
 	if (fd >= 0)
-		close(fd);
+		triton_close_fd(fd, "pptp:module-probe");
 	else if (system("modprobe -q pptp"))
 		log_warn("failed to load pptp kernel module\n");
 
@@ -904,19 +907,19 @@ static void pptp_init(void)
   setsockopt(serv.hnd.fd, SOL_SOCKET, SO_REUSEADDR, &serv.hnd.fd, 4);
   if (bind (serv.hnd.fd, (struct sockaddr *) &addr, sizeof (addr)) < 0) {
     log_emerg("pptp: failed to bind socket: %s\n", strerror(errno));
-		close(serv.hnd.fd);
+		triton_close_fd(serv.hnd.fd, "pptp:start:error");
     return;
   }
 
   if (listen (serv.hnd.fd, 100) < 0) {
     log_emerg("pptp: failed to listen socket: %s\n", strerror(errno));
-		close(serv.hnd.fd);
+		triton_close_fd(serv.hnd.fd, "pptp:start:error");
     return;
   }
 
 	if (fcntl(serv.hnd.fd, F_SETFL, O_NONBLOCK)) {
     log_emerg("pptp: failed to set nonblocking mode: %s\n", strerror(errno));
-		close(serv.hnd.fd);
+		triton_close_fd(serv.hnd.fd, "pptp:start:error");
     return;
 	}
 
